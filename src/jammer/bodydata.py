@@ -13,6 +13,8 @@ A prepared track is
     summ    [G, 18]   standardised summary (mean and std over time) of the
                       "now" descriptor of the window starting at each point
                       of a 1 s grid (frame BURN_MAX + 50 g)
+    level   [T50]     causal musical level in [-2, 2] (see `causal_level`);
+                      used only to price effort in the loss, never an input
     nbr     [G, NBR_K] present-matched neighbours: grid indices of the
                       windows of the same track whose summary is nearest,
                       at least 12 s from the anchor and from each other
@@ -33,6 +35,8 @@ import os
 import numpy as np
 import torch
 
+from .body import FAST_LAG
+
 FPS = 50
 SLOW_EVERY = 10  # 50 Hz frames per slow step
 MUSIC_EVERY = 5  # 50 Hz frames per music-target frame (10 Hz)
@@ -44,6 +48,9 @@ BURN_MAX = 6 * FPS  # longest burn-in the sampler leaves room for
 SLOW_WINDOWS_S = (4, 16, 64)
 GRID = 5 * SLOW_EVERY  # frames between points of the present-matching grid (1 s)
 NBR_K = 8
+LEVEL_COLS = (N_DESC, N_DESC + 1)  # loudness (rms) and low-band energy, in both formats
+SYNC_MARGIN = 30  # frames (0.6 s) of fast features either side of the window for the sync head
+SYNC_CTX = 4  # extra past frames for its causal 5-frame convolution
 
 
 # -- loaders (raw, unstandardised) -------------------------------------------
@@ -166,12 +173,29 @@ def prepare(raw_tracks, stats=None):
         T = len(t["fast"])
         t["music"] = t["fast"][:, :N_DESC].reshape(T // MUSIC_EVERY, MUSIC_EVERY, N_DESC).mean(1)
         t["summ"] = now_summary(t)
+        t["level"] = causal_level(t["fast"])
     if fit:
         stats["summ_mean"], stats["summ_std"] = _stats([t["summ"] for t in out])
     for t in out:
         t["summ"] = ((t["summ"] - stats["summ_mean"]) / stats["summ_std"]).astype(np.float32)
         t["nbr"] = neighbour_table(t["summ"])
     return out, stats
+
+
+def causal_level(fast, smooth_s=1.0, prior_s=10.0, prior_var=3.0):
+    """Musical level per frame: loudness + low band (standardised columns),
+    1 s trailing mean, z-scored against the mean / std of the track so far
+    (with a 10 s prior of mean 0 so the first seconds are defined), clipped
+    to [-2, 2]. Causal: frame t uses frames <= t."""
+    x = fast[:, LEVEL_COLS[0]].astype(np.float64) + fast[:, LEVEL_COLS[1]]
+    n = int(smooth_s * FPS)
+    c = np.concatenate([[0.0], np.cumsum(x)])
+    i = np.arange(len(x)) + 1
+    xs = (c[i] - c[np.maximum(i - n, 0)]) / np.minimum(i, n)
+    n0 = prior_s * FPS
+    mu = np.cumsum(xs) / (i + n0)
+    var = (np.cumsum(xs * xs) + n0 * prior_var) / (i + n0) - mu**2
+    return np.clip((xs - mu) / np.sqrt(np.maximum(var, 1e-3)), -2, 2).astype(np.float32)
 
 
 # -- present matching -----------------------------------------------------------
@@ -259,6 +283,9 @@ def collate(tracks, picks, burn, slow_picks=None, delta=True):
         slow=f([window(tracks[i], t0, burn)[1] for i, t0 in slow_picks]),
         now=f([music_now(tracks[i], t0) for i, t0 in picks]),
         next=f([music_next(tracks[i], t0, delta) for i, t0 in picks]),
+        level=f([tracks[i]["level"][t0 - burn : t0 + OBS] for i, t0 in picks]),
+        # fast features for the sync head: row k is frame t0 - FAST_LAG - SYNC_MARGIN - SYNC_CTX + k
+        sync=f([tracks[i]["fast"][t0 - FAST_LAG - SYNC_MARGIN - SYNC_CTX : t0 + OBS - FAST_LAG + SYNC_MARGIN] for i, t0 in picks]),
         track=torch.tensor([i for i, _ in picks]),
         t0=torch.tensor([t0 for _, t0 in picks]),
         burn=burn,

@@ -11,6 +11,11 @@ change relative to the observed 4 s, and half of each batch is groups of
 present-matched windows: same track, >= 12 s apart, nearly the same "now"
 descriptor statistics -- negatives a purely reactive body cannot separate.
 
+Two further terms, on by default: the effort price per frame is
+effort * exp(-effort_alpha * level(t)) (moving is cheap when the music is
+loud, dear when it is quiet), and a frame-aligned sync head (see sync_loss)
+that pays for movement landing on the sound.
+
 --reference full|fast trains the same heads with no body, directly on the
 controller's causal inputs over burn-in + window (a ceiling for any body) or
 on the fast features of the observed window only (the reactive floor).
@@ -34,6 +39,8 @@ from . import bodydata as bd
 from .body import FAST_LAG, N_COORD, SLOW_EVERY, Body
 
 EMB = 64
+SYNC_EMB = 32
+SYNC_SHIFTS = [s * d for d in (2, 3, 5, 10, 15, 20, 25, 30) for s in (-1, 1)]  # frames: +-0.04, +-0.06, +-0.1 .. +-0.6 s
 
 
 class MusicEncoder(nn.Module):
@@ -59,9 +66,12 @@ class Heads(nn.Module):
     "velocity" (frame-to-frame differences only) or "raw".
     """
 
-    def __init__(self, n_in=N_COORD, observe="demean"):
+    def __init__(self, n_in=N_COORD, observe="demean", n_fast=12):
         super().__init__()
         self.observe_mode = observe
+        # sync head: memoryless per-frame observer, 5-frame causal conv on the music
+        self.sync_obs = nn.Sequential(nn.Linear(2 * N_COORD, 64), nn.GELU(), nn.Linear(64, SYNC_EMB))
+        self.sync_mus = nn.Sequential(nn.Conv1d(n_fast, 64, bd.SYNC_CTX + 1), nn.GELU(), nn.Conv1d(64, SYNC_EMB, 1))
         self.conv = nn.Sequential(
             nn.Conv1d(n_in, 64, 5, stride=2, padding=2),
             nn.GELU(),
@@ -73,7 +83,7 @@ class Heads(nn.Module):
         self.fc = nn.Sequential(nn.Linear(64 * 13, 128), nn.GELU())
         self.obs_now, self.obs_next = nn.Linear(128, EMB), nn.Linear(128, EMB)
         self.enc_now, self.enc_next = MusicEncoder(), MusicEncoder()
-        self.log_scale = nn.Parameter(torch.full((2,), np.log(10.0)))
+        self.log_scale = nn.Parameter(torch.full((3,), np.log(10.0)))  # now, next, sync
 
     def embed(self, x):
         """x[B, T, n_in] -> (now, next) unit embeddings."""
@@ -93,7 +103,7 @@ class Heads(nn.Module):
         return self.embed(x)
 
     def scales(self):
-        return self.log_scale.clamp(max=np.log(50.0)).exp()
+        return self.log_scale.clamp(max=np.log(50.0)).exp()  # now, next, sync
 
 
 def reference_input(b, kind):
@@ -110,6 +120,36 @@ def reference_input(b, kind):
         held = torch.cat([torch.zeros_like(slow[:, :1]), slow[:, :-1]], 1).repeat_interleave(SLOW_EVERY, 1)
         x = torch.cat([x, held], 2)
     return x.reshape(B, x.shape[1] // 2, 2, -1).mean(2)
+
+
+def sync_loss(heads, q_obs, v_obs, sync_fast, noise, exclude=None):
+    """Frame-aligned contrastive term at 50 Hz.
+
+    The observer is memoryless: frame t of the window is embedded from
+    (q_t minus the window mean, 0.2 q'_t) plus noise, nothing else. The music
+    side embeds the fast features the controller receives at that frame
+    (those of t - FAST_LAG, with 4 more past frames). A window's score
+    against a music sequence is the mean over its 200 frames of the
+    per-frame cosine. Negatives: the other windows of the batch, and the
+    window's own music shifted by +-0.1 .. +-0.6 s. With no memory in the
+    observer, movement that trails the sound by more than the availability
+    lag loses to a shifted copy.
+    Returns loss, top-1 accuracy, and the fraction of windows whose aligned
+    score beats all of their shifted copies."""
+    B, m = len(q_obs), bd.SYNC_MARGIN
+    x = torch.cat([q_obs - q_obs.mean(1, keepdim=True), 0.2 * v_obs], 2)
+    if noise > 0:
+        x = x + noise * torch.randn_like(x)
+    M = F.normalize(heads.sync_obs(x), dim=2)
+    A = F.normalize(heads.sync_mus(sync_fast.transpose(1, 2)).transpose(1, 2), dim=2)  # [B, OBS + 2 m, E]
+    cross = torch.einsum("ite,jte->ij", M, A[:, m : m + bd.OBS]) / bd.OBS
+    shifted = torch.stack([(M * A[:, m + d : m + d + bd.OBS]).sum(2).mean(1) for d in SYNC_SHIFTS], 1)
+    own = cross.diag()
+    if exclude is not None:
+        cross = cross.masked_fill(exclude, -1e9)
+    logits = heads.scales()[2] * torch.cat([cross, shifted], 1)
+    y = torch.arange(B)
+    return F.cross_entropy(logits, y), (logits.argmax(1) == y).float().mean(), (own[:, None] > shifted).all(1).float().mean()
 
 
 def info_nce(zm, zt, scale, exclude=None):
@@ -149,7 +189,7 @@ def load_ckpt(path):
         body = Body(ck["n_fast"], ck["n_slow"], use_slow=not a["no_slow"])
         body.load_state_dict(ck["body"])
         body.eval()
-    heads = Heads(ck["n_in"], a["observe"])
+    heads = Heads(ck["n_in"], a["observe"], ck["n_fast"])
     heads.load_state_dict(ck["heads"])
     return body, heads.eval(), ck
 
@@ -166,6 +206,8 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--noise", type=float, default=0.25, help="observer noise sigma on q")
     ap.add_argument("--effort", type=float, default=0.03, help="weight of mean u^2")
+    ap.add_argument("--effort-alpha", type=float, default=0.7, help="effort price = effort * exp(-alpha * level); 0 = flat")
+    ap.add_argument("--w-sync", type=float, default=1.0, help="weight of the frame-aligned sync term; 0 = off")
     ap.add_argument("--w-now", type=float, default=1.0)
     ap.add_argument("--w-next", type=float, default=1.0)
     ap.add_argument("--no-slow", action="store_true", help="reactive body: no slow features")
@@ -195,7 +237,7 @@ def main():
     body = None if args.reference else Body(n_fast, n_slow, use_slow=not args.no_slow)
     n_in = {None: N_COORD, "fast": n_fast, "full": n_fast + n_slow}[args.reference]
     dims = dict(n_fast=n_fast, n_slow=n_slow, n_in=n_in)
-    heads = Heads(n_in, args.observe)
+    heads = Heads(n_in, args.observe, n_fast)
     params = (list(body.parameters()) if body else []) + list(heads.parameters())
     if body:
         print(f"controller params {sum(p.numel() for p in body.parameters())}")
@@ -217,14 +259,18 @@ def main():
             q_obs = out["q"][:, burn:]
             zm_now, zm_next = heads.observe(q_obs, args.noise)
             effort = (out["u"] ** 2).mean()
+            priced = (torch.exp(-args.effort_alpha * b["level"])[..., None] * out["u"] ** 2).mean()
         else:
             zm_now, zm_next = heads.embed(reference_input(b, args.reference))
-            effort = torch.zeros(())
-        s_now, s_next = heads.scales()
+            effort = priced = torch.zeros(())
+        s_now, s_next = heads.scales()[:2]
         near = bd.near_mask(b["track"], b["t0"])
+        l_sync = a_sync = a_shift = torch.zeros(())
+        if body and args.w_sync > 0:
+            l_sync, a_sync, a_shift = sync_loss(heads, q_obs, out["v"][:, burn:], b["sync"], args.noise, near)
         l_now, a_now = info_nce(zm_now, heads.enc_now(b["now"]), s_now, near)
         l_next, a_next = info_nce(zm_next, heads.enc_next(b["next"]), s_next, near)
-        loss = args.w_now * l_now + args.w_next * l_next + args.effort * effort
+        loss = args.w_now * l_now + args.w_next * l_next + args.w_sync * l_sync + args.effort * priced
         opt.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(params, 1.0)
@@ -247,7 +293,13 @@ def main():
             if body:
                 with torch.no_grad():
                     q_std = q_obs.std(dim=1).mean(0)  # per coordinate: std over time, mean over batch
+                    lv = b["level"][:, burn:].mean(1)  # per-window level vs per-window motion energy
+                    en = (out["v"][:, burn:] ** 2).sum(2).mean(1)
                     rec.update(
+                        nce_sync=l_sync.item(),
+                        acc_sync=a_sync.item(),
+                        acc_shift=a_shift.item(),
+                        level_energy_corr=torch.corrcoef(torch.stack([lv, en]))[0, 1].item(),
                         effort=effort.item(),
                         u_sat=(out["u"].abs() > 0.95).float().mean().item(),
                         q_std_min=q_std.min().item(),

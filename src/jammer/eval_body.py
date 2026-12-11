@@ -25,10 +25,13 @@ inference.
 
     python -m jammer.eval_body plot out/e3/traj/a.npz --at 54.6 -o out/e3/a_q.png
     python -m jammer.eval_body spectrum out/e3/traj/*.npz
+    python -m jammer.eval_body sync out/e3/traj/*.npz
 
 plot: the 16 coordinates of a trajectory file around a time (a quick check
 that the motion is neither flat, saturated nor jitter). spectrum: share of
 motion power per frequency band and the mean within-window (4 s) std.
+sync: how the motion of a trajectory file sits on its audio (see
+`sync_metrics`); needs the track's signal file under --data.
 """
 
 import argparse
@@ -40,7 +43,7 @@ import numpy as np
 import torch
 
 from . import bodydata as bd
-from .body import FPS, rollout_stream
+from .body import FAST_LAG, FPS, rollout_stream
 from .train_body import load_ckpt, reference_input
 
 PRE, POST = 20.0, 10.0
@@ -141,7 +144,7 @@ def retrieval(body, heads, tracks, cfg, mode="rollout", hop_s=2.0, shuffle_slow=
         summ.append(torch.from_numpy(tr["summ"][gi]))
     zs = {k: torch.cat(v) for k, v in zs.items()}
     tid, t0s = torch.tensor(tid), torch.tensor(np.array(t0s))
-    s_now, s_next = heads.scales()
+    s_now, s_next = heads.scales()[:2]
     res = {"n": len(tid)}
     for key, cand in candidate_sets(tid, t0s, torch.cat(summ)).items():
         r_now = _rank_metrics(zs["m_now"], zs["t_now"], s_now, cand)
@@ -257,7 +260,9 @@ def cmd_rollout(args):
     for tr in load_for(ck, args.data, args.tracks and args.tracks.split(",")):
         q, tension, effort = rollout_stream(body, tr["fast"], tr["slow"])
         path = os.path.join(args.out, tr["name"] + ".npz")
-        np.savez(path, q=q, fps=FPS, name=tr["name"], aux_tension=tension, aux_effort=effort)
+        # audio_lag_s: the controller hears the audio this late, so playback
+        # should delay the audio by as much to line the two up
+        np.savez(path, q=q, fps=FPS, name=tr["name"], aux_tension=tension, aux_effort=effort, audio_lag_s=FAST_LAG / FPS)
         print(f"wrote {path}  q{q.shape} |q| max {np.abs(q).max():.2f} std {q.std(0).mean():.2f}")
 
 
@@ -309,6 +314,89 @@ def cmd_spectrum(args):
         print(f"| {path} | " + " | ".join(f"{x:.3f}" for x in share) + f" | {wstd:.3f} | {q.std(0).mean():.3f} |")
 
 
+def _centred_mean(x, n):
+    return np.convolve(x, np.ones(n) / n, mode="same")
+
+
+def _beat_share(x, f_beat, fps):
+    """Share of the power of x (mean removed) within +-5 % of the beat
+    frequency, its half and its double."""
+    P = np.abs(np.fft.rfft(x - x.mean())) ** 2
+    f = np.fft.rfftfreq(len(x), 1 / fps)
+    near = np.zeros(len(f), bool)
+    for m in (0.5, 1, 2):
+        near |= np.abs(f - m * f_beat) <= 0.05 * m * f_beat
+    return float(P[near].sum() / P[1:].sum())
+
+
+def sync_metrics(q, onset, loud, drops, fps=FPS):
+    """Motion against audio (analysis only, non-causal). q[T,16]; onset[T]
+    onset strength; loud[T] loudness (dB-like); drops in s.
+
+    lag_s, xcorr_peak: lag at the peak of the cross-correlation (within
+        +-1 s) between the limb-speed accent and the onset accent, each
+        being the signal minus its centred 0.5 s mean. Positive = movement
+        after sound (beat-period aliases resolved towards 0). The
+        trajectory's own audio_lag_s (0.12) is not
+        subtracted.
+    drop_energy_ratio: geometric mean over drops of mean motion energy
+        (squared limb speed) in the 4 s after / the 4 s before.
+    beat_share: share of limb-speed power at the beat frequency, half and
+        double (+-5 %); tempo from the onset autocorrelation peak within
+        0.3-1.0 s. onset_beat_share: the same for the onset strength.
+    loud_corr: correlation of 2 s-smoothed motion energy and loudness."""
+    T = min(len(q), len(onset))
+    speed = np.r_[0.0, np.linalg.norm(np.diff(q[:T, :13], axis=0), axis=1) * fps]
+    onset, loud = onset[:T].astype(np.float64), loud[:T].astype(np.float64)
+    z = lambda x: (x - x.mean()) / (x.std() + 1e-12)
+    n = int(0.5 * fps)
+    a, o = z(speed - _centred_mean(speed, n)), z(onset - _centred_mean(onset, n))
+    L = int(fps)
+    lags = np.arange(-L, L + 1)
+    xc = np.array([np.mean(a[L + k : T - L + k] * o[L : T - L]) for k in lags])
+    # music is periodic, so the correlation has near-equal peaks one beat
+    # apart: of the lags within 5 % of the maximum, report the one nearest 0
+    top = np.flatnonzero(xc >= xc.max() - 0.05 * abs(xc.max()))
+    k = int(top[np.abs(lags[top]).argmin()])
+    oz = z(onset)
+    ac = np.array([np.mean(oz[j:] * oz[: T - j]) for j in range(int(1.0 * fps) + 2)])
+    lo = int(0.3 * fps)
+    seg = ac[lo : int(1.0 * fps) + 1]
+    j = lo + int(np.flatnonzero(seg >= seg.max() - 0.05 * abs(seg.max()))[0])  # shortest of near-equal periods
+    den = ac[j - 1] - 2 * ac[j] + ac[j + 1]
+    period = (j + (0.5 * (ac[j - 1] - ac[j + 1]) / den if den < 0 else 0.0)) / fps
+    energy = speed**2
+    w = int(4 * fps)
+    ratios = [energy[i : i + w].mean() / energy[i - w : i].mean() for i in (int(round(d * fps)) for d in drops) if i - w >= 0 and i + w <= T]
+    m = int(2 * fps)
+    return dict(
+        lag_s=float(lags[k] / fps),
+        xcorr_peak=float(xc[k]),
+        drop_energy_ratio=float(np.exp(np.mean(np.log(ratios)))) if ratios else float("nan"),
+        bpm=60 / period,
+        beat_share=_beat_share(speed, 1 / period, fps),
+        onset_beat_share=_beat_share(onset, 1 / period, fps),
+        loud_corr=float(np.corrcoef(_centred_mean(energy, m), _centred_mean(loud, m))[0, 1]),
+    )
+
+
+def cmd_sync(args):
+    raw = {os.path.splitext(os.path.basename(p))[0]: p for p in sorted(glob.glob(args.data))}
+    cols = ("lag_s", "xcorr_peak", "drop_energy_ratio", "beat_share", "onset_beat_share", "loud_corr", "bpm")
+    print("| trajectory | lag (s) | xcorr peak | energy after/before drop | beat share | (onsets) | corr with loudness | bpm |")
+    print("|---|---|---|---|---|---|---|---|")
+    res = {}
+    for path in args.trajs:
+        d = np.load(path)
+        tr = bd.load_track(raw[str(d["name"])])
+        # raw fast columns: the last descriptor dimension is flux (onset strength), then loudness
+        r = sync_metrics(d["q"], tr["fast"][:, bd.N_DESC - 1], tr["fast"][:, bd.N_DESC], tr["drops"], float(d["fps"]))
+        res[path] = r
+        print(f"| {path} | {r['lag_s']:+.2f} | " + " | ".join(f"{r[c]:.3f}" for c in cols[1:6]) + f" | {r['bpm']:.1f} |")
+    if args.out:
+        json.dump(res, open(args.out, "w"), indent=1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -317,6 +405,10 @@ def main():
     p.add_argument("--at", type=float, required=True, help="time in s (e.g. a drop)")
     p.add_argument("-o", "--out", default="out/e3/q.png")
     sub.add_parser("spectrum").add_argument("trajs", nargs="+")
+    p = sub.add_parser("sync")
+    p.add_argument("trajs", nargs="+")
+    p.add_argument("--data", default="data/signals/*.npz")
+    p.add_argument("-o", "--out", default=None)
     for name in ("retrieval", "drops", "rollout"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="data/signals/*.npz")
@@ -328,7 +420,7 @@ def main():
             p.add_argument("ckpt")
             p.add_argument("-o", "--out", default="out/e3/traj" if name == "rollout" else None)
     args = ap.parse_args()
-    {"retrieval": cmd_retrieval, "drops": cmd_drops, "rollout": cmd_rollout, "plot": cmd_plot, "spectrum": cmd_spectrum}[args.cmd](args)
+    {"retrieval": cmd_retrieval, "drops": cmd_drops, "rollout": cmd_rollout, "plot": cmd_plot, "spectrum": cmd_spectrum, "sync": cmd_sync}[args.cmd](args)
 
 
 if __name__ == "__main__":

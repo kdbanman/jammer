@@ -267,7 +267,7 @@ def test_e0_loader_and_end_to_end_step():
     if not paths:
         pytest.skip("local E0 signals not present")
     from jammer.eval_body import retrieval
-    from jammer.train_body import Heads, info_nce, reference_input
+    from jammer.train_body import Heads, info_nce, reference_input, sync_loss
 
     tracks, _ = bd.prepare([bd.load_track(paths[0])])
     t = tracks[0]
@@ -277,7 +277,8 @@ def test_e0_loader_and_end_to_end_step():
     out = body.unroll(b["fast"], b["slow"])
     zn, zx = heads.observe(out["q"][:, 200:], 0.1)
     loss, _ = info_nce(zx, heads.enc_next(b["next"]), heads.scales()[1], bd.near_mask(b["track"], b["t0"]))
-    loss.backward()
+    l_sync, _, _ = sync_loss(heads, out["q"][:, 200:], out["v"][:, 200:], b["sync"], 0.1, bd.near_mask(b["track"], b["t0"]))
+    (loss + l_sync).backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in body.parameters())
     cfg = dict(noise=0.1, next_target="delta", reference=None)
     r = retrieval(body, heads, tracks, cfg, mode="burnin", hop_s=20.0)
@@ -355,3 +356,61 @@ def test_spectrum_bands():
     share, wstd = spectrum(q)
     np.testing.assert_allclose(share, [0, 0.2, 0.8, 0], atol=1e-3)
     assert abs(wstd - (np.sqrt(0.5) + np.sqrt(2)) / 2) < 0.01
+
+
+def test_level_is_causal_and_bounded():
+    r = np.random.default_rng(0)
+    x = r.normal(size=(6000, F)).astype(np.float32)
+    x[3000:, 9:11] += 3.0  # gets loud half way
+    y = x.copy()
+    y[4000:] -= 5.0
+    a, b = bd.causal_level(x), bd.causal_level(y)
+    assert a.shape == (6000,) and np.abs(a).max() <= 2
+    assert np.array_equal(a[:4000], b[:4000]) and not np.allclose(a[4000:], b[4000:])
+    assert a[3100:3500].mean() > 1.0 and abs(a[2000:3000].mean()) < 0.5
+
+
+def test_sync_inputs_and_shift_sensitivity():
+    """The batch's sync features are aligned so that the aligned slice ends
+    at the frame the controller receives; a motion that is a memoryless
+    function of that frame is matched at zero shift, not at a shifted one."""
+    from jammer.body import FAST_LAG
+    from jammer.train_body import SYNC_SHIFTS, Heads, sync_loss
+
+    tracks, _ = bd.prepare([fake_raw(9000, 0), fake_raw(9000, 1)])
+    b = bd.sample_batch(tracks, 8, 200, np.random.default_rng(0))
+    i, t0 = b["track"][0].item(), b["t0"][0].item()
+    m, c = bd.SYNC_MARGIN, bd.SYNC_CTX
+    assert b["sync"].shape == (8, bd.OBS + 2 * m + c, F) and b["level"].shape == (8, 400)
+    # conv output index m + t reads rows m + t .. m + t + c; the last is frame t0 + t - FAST_LAG
+    assert np.array_equal(b["sync"][0, m + c].numpy(), tracks[i]["fast"][t0 - FAST_LAG])
+    torch.manual_seed(0)
+    heads = Heads()
+    lagged = b["sync"][:, m + c : m + c + bd.OBS]  # what the controller receives during the window
+    q = torch.zeros(8, bd.OBS, N_COORD)
+    opt = torch.optim.Adam(heads.parameters(), lr=3e-3)
+    for _ in range(150):  # "velocity" is a fixed memoryless function of the current input frame
+        v = 5 * torch.cat([lagged, lagged[..., :4]], 2)
+        loss, acc, shift_acc = sync_loss(heads, q, v, b["sync"], 0.0)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert shift_acc > 0.8 and len(SYNC_SHIFTS) == 16
+
+
+def test_sync_metrics_recover_lag_and_beat():
+    from jammer.eval_body import sync_metrics
+
+    fps, T = 50, 50 * 120
+    onset = np.zeros(T)
+    onset[::25] = 1.0  # 120 bpm
+    onset += 0.01 * np.random.default_rng(0).normal(size=T)
+    speed = np.roll(onset, 10) + 0.2  # movement accents 0.2 s after the sound
+    speed[50 * 60 :] *= 2  # twice as fast after a "drop" at 60 s
+    q = np.zeros((T, N_COORD))
+    q[:, 0] = np.cumsum(speed) / fps
+    loud = np.r_[np.zeros(50 * 60), np.ones(50 * 60)]
+    r = sync_metrics(q, onset, loud, [60.0], fps)
+    assert abs(r["lag_s"] - 0.2) < 0.03 and r["xcorr_peak"] > 0.8
+    assert abs(r["bpm"] - 120) < 3 and r["beat_share"] > 0.1  # a pulse train spreads over all harmonics
+    assert abs(r["drop_energy_ratio"] - 4) < 0.5 and r["loud_corr"] > 0.9

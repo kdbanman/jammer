@@ -162,3 +162,72 @@ The body neither went limp nor jittery, so noise and effort were left
 alone (3–5 % of controls saturated). Posture still drifts — about half the
 power is below 0.2 Hz — but now as an unpenalised by-product the observer
 cannot use; |q| reaches 2.2 on the held-out track, beyond the nominal ±1.5.
+
+### Round 3: level-priced effort, sync head, sync metrics
+
+- **Level-priced effort** (`--effort-alpha 0.7`, 0 = flat): the effort term
+  is `effort · mean(exp(−α·level(t)) · u²)`. `level` (`bodydata.causal_level`)
+  is loudness + low band (standardised), 1 s trailing mean, z-scored against
+  the mean/std of the track so far (10 s prior of mean 0), clipped to ±2. It
+  is used only in the loss; the controller has to infer it.
+- **Sync head** (`--w-sync 1`, 0 = off; `train_body.sync_loss`): memoryless
+  per-frame observer at 50 Hz on (q_t − window mean, 0.2 q̇_t) + noise,
+  against a per-frame music embedding (5-frame causal conv ending at
+  t − 6 frames); window score = mean per-frame cosine; negatives = other
+  windows in the batch and the window's own music shifted by ±0.04, ±0.06,
+  ±0.1 … ±0.6 s. *Deviation:* this observer is given the body's true
+  velocity (plus noise); finite differences of q at σ = 0.25 are almost all
+  noise. The two finest shifts were added after a first run with only
+  ±0.1 … ±0.6 s.
+- **`audio_lag_s = 0.12`** is written into rolled-out trajectory files.
+- Natural frequencies were left as they were.
+- **`eval_body sync`** (`sync_metrics`): lag and height of the peak
+  cross-correlation between limb-speed accent and onset accent (each minus
+  its centred 0.5 s mean; of near-equal peaks one beat apart the one
+  nearest 0 is reported; the 0.12 s availability lag is not subtracted);
+  motion energy 4 s after / before drops; share of limb-speed power within
+  ±5 % of the beat frequency, half and double; correlation of 2 s-smoothed
+  motion energy with loudness.
+
+Smoke rerun (same split and budget, ~1,200 steps). Two runs of each body
+are shown where they exist (run A: shifts ±0.1 … ±0.6 s; run B: final
+defaults) because they differ by as much as the rounds do.
+
+| trajectory | lag (s) | xcorr peak | energy after/before drop | beat share (onsets: 0.26 / 0.39) | corr with loudness |
+|---|---|---|---|---|---|
+| the_storm, round 1 | +0.20 | 0.15 | 1.48 | 0.13 | 0.72 |
+| the_storm, round 2 | +0.20 | 0.14 | 1.11 | 0.13 | 0.56 |
+| the_storm, round 3 full A / B | +0.18 / +0.18 | 0.15 / 0.15 | 1.48 / 1.17 | 0.10 / 0.10 | 0.73 / 0.58 |
+| the_storm, round 3 reactive A / B | +0.20 / −0.14 | 0.20 / 0.14 | 1.30 / 1.30 | 0.12 / 0.09 | 0.68 / 0.76 |
+| voyage_to_pluto, round 2 | +0.14 | 0.25 | 1.23 | 0.28 | 0.20 |
+| voyage_to_pluto, round 3 full A / B | +0.32 / +0.48 | 0.25 / 0.24 | 1.14 / 1.20 | 0.24 / 0.26 | 0.26 / 0.22 |
+| voyage_to_pluto, round 3 reactive A / B | +0.12 / −0.24 | 0.24 / 0.25 | 0.58 / 0.60 | 0.30 / 0.27 | 0.07 / 0.07 |
+
+Reading, honestly: neither new term has a measurable effect yet.
+
+- The sync loss is solved almost immediately (≈ 0.002, every window beats
+  all its shifted copies by step ~125) and then gives no gradient. A score
+  summed over 200 frames only needs *some* component of the motion to
+  follow the fast features; it does not force speed accents onto onsets.
+  The accent cross-correlation stays low and broad (0.14–0.25), which is
+  also why the lag estimate jumps between runs; beat share did not rise
+  (slightly lower on the_storm).
+- These metrics do not reproduce the two faults measured on the video for
+  round 2 (energy falling ×0.79 across the drop, accents 0.5 s late): here
+  round 2 gives 1.11 over the track's three drops and +0.20 s (0.08 s
+  beyond the availability lag). The video measures the rendered figure, and
+  the cross-correlation peak is weak enough that a beat-period alias
+  (0.34 s at 176 bpm) is plausible in either measurement.
+- Level pricing: drop energy ratio and loudness correlation went up in run
+  A and not in run B.
+- Degraded: more control effort (mean u² 0.31 → 0.38–0.43, saturated
+  controls 3–5 % → 8–13 %), power above 4 Hz 0.2 % → 0.4–0.7 %, |q| up to
+  2.3–2.5.
+
+Retrieval, whole-track rollouts, next top-1 / top-5 (run B; run A in
+brackets where different in kind): full 0.19 / 0.41 same-track, 0.40 / 0.79
+matched (A: 0.44 / 0.81); reactive 0.23 / 0.52 same-track, 0.54 / 0.82
+matched (A: 0.45 / 0.81); *now* top-1 0.98 / 0.96. Still no anticipation
+gap. Spectrum (full B; <0.2, 0.2–1, 1–4, >4 Hz; std within 4 s): the_storm
+0.53 / 0.25 / 0.22 / 0.004, 0.33; voyage_to_pluto 0.44 / 0.29 / 0.27 /
+0.007, 0.26.
