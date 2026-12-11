@@ -10,6 +10,11 @@ record revisions in the changelog at the bottom.
   *t*. Lookahead turns anticipation into simply knowing.
 - **First success test:** on unseen songs, the visual changes measurably
   *before* a breakdown/drop, not just at it.
+  - *Tightened after the survey:* builds are audible, so a reactive riser
+    detector passes this too. The headline number is therefore the margin
+    over a causal acoustic (mel) baseline, and the hard cases are **fake
+    drops** (a build that does not resolve) and **repeated builds** (same
+    audio, different continuation).
 
 ## Beliefs
 
@@ -76,3 +81,11 @@ is worth it.
 ## Changelog
 
 - 2026-12-11: first version.
+- 2026-12-11: after `prior-art.md`. (1) Success test tightened as above.
+  (2) Raw LM surprise is reported to track loudness/timbre closely, so E0/E1
+  must control for acoustic novelty and treat entropy and forecast confidence
+  as the more promising pre-drop signals. (3) Nobody seems to have probed a
+  causal music LM for form; E1 on a 30 s-context model may be null, and
+  form-level anticipation is expected to live in E2. (4) Novelty is narrower
+  than first assumed: beat-scale (~0.5 s) forecast-driven motion exists;
+  structural-scale causal anticipation in visuals appears open.
