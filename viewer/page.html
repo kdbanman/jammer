@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:; img-src data:">
+<title>__TITLE__</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #06070b; color: #aab3c5; overflow: hidden;
+    font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-text-size-adjust: 100%; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 18px; background: rgba(6, 7, 11, 0.55); border: 0; color: #e4e9f5; font: inherit; cursor: pointer; padding: 24px; }
+  #start .ring { width: 76px; height: 76px; border-radius: 50%; border: 1px solid #8fa3cf; display: flex;
+    align-items: center; justify-content: center; }
+  #start .ring::after { content: ""; margin-left: 6px; border-style: solid; border-width: 13px 0 13px 21px;
+    border-color: transparent transparent transparent #e4e9f5; }
+  #start:hover .ring, #start:focus-visible .ring { background: rgba(143, 163, 207, 0.16); }
+  #start h1 { font-size: 20px; font-weight: 500; letter-spacing: 0.02em; margin: 0; text-align: center; }
+  body.started #start { display: none; }
+  #ui { position: fixed; left: 0; right: 0; bottom: 0; padding: 28px max(16px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-bottom));
+    background: linear-gradient(rgba(6, 7, 11, 0), rgba(6, 7, 11, 0.82) 55%); display: flex; flex-direction: column; gap: 8px; }
+  #meta { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
+  #caption { color: #d5dbea; }
+  #caption:empty { display: none; }
+  #credit { color: #7d879d; font-size: 12px; overflow-wrap: anywhere; }
+  #bar { display: flex; align-items: center; gap: 12px; }
+  button.ctl { background: none; color: inherit; font: inherit; border: 1px solid #2a3044; border-radius: 4px;
+    padding: 6px 12px; cursor: pointer; min-height: 32px; }
+  button.ctl:hover { border-color: #55607c; color: #e4e9f5; }
+  #play { min-width: 64px; }
+  #morphs { display: flex; flex: none; }
+  #morphs button { border-radius: 0; margin-left: -1px; }
+  #morphs button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
+  #morphs button:last-child { border-radius: 0 4px 4px 0; }
+  #morphs button[aria-pressed="true"] { color: #e4e9f5; border-color: #8fa3cf; background: rgba(143, 163, 207, 0.14); position: relative; }
+  #scrub { position: relative; flex: 1; height: 32px; cursor: pointer; touch-action: none; min-width: 60px; }
+  #scrub::before { content: ""; position: absolute; left: 0; right: 0; top: 15px; height: 2px; background: #1f2433; }
+  #fill { position: absolute; left: 0; top: 15px; height: 2px; width: 0; background: #8fa3cf; }
+  #knob { position: absolute; top: 11px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: #c9d4ee; left: 0; }
+  #time { font-variant-numeric: tabular-nums; white-space: nowrap; color: #8791a8; }
+  @media (max-width: 560px) {
+    #meta { flex-direction: column; align-items: stretch; gap: 8px; }
+    #morphs { align-self: flex-start; }
+    #bar { gap: 8px; }
+    #play { min-width: 56px; padding: 6px 8px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="start" aria-label="Play">
+  <span class="ring"></span>
+  <h1>__TITLE__</h1>
+</button>
+<div id="ui">
+  <div id="meta">
+    <div>
+      <div id="caption">__CAPTION__</div>
+      <div id="credit">__CREDIT__</div>
+    </div>
+    <div id="morphs" role="group" aria-label="Morphology"></div>
+  </div>
+  <div id="bar">
+    <button class="ctl" id="play">play</button>
+    <div id="scrub" role="slider" aria-label="Position" tabindex="0"><div id="fill"></div><div id="knob"></div></div>
+    <span id="time">0:00 / 0:00</span>
+  </div>
+</div>
+<script type="application/json" id="traj-meta">__META__</script>
+<script type="application/octet-stream" id="traj-bin">__TRAJ_B64__</script>
+<script type="application/octet-stream" id="audio-bin" data-mime="__AUDIO_MIME__">__AUDIO_B64__</script>
+<script>__BODY_JS__</script>
+<script>__PAGE_JS__</script>
+</body>
+</html>
