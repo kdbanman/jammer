@@ -200,7 +200,7 @@ def test_slow_standin_is_causal():
 def test_target_views():
     tracks, _ = bd.prepare([fake_raw(6000, 0)])
     t, t0 = tracks[0], 1200
-    now, nxt = bd.music_now(t, t0), bd.music_next(t, t0)
+    now, nxt = bd.music_now(t, t0), bd.music_next(t, t0, delta=False)
     assert now.shape == (40, bd.N_DESC) and nxt.shape == (80, bd.N_DESC)
     np.testing.assert_allclose(now[0], t["fast"][t0 : t0 + 5, : bd.N_DESC].mean(0), atol=1e-6)
     np.testing.assert_allclose(nxt[0], t["fast"][t0 + 200 : t0 + 205, : bd.N_DESC].mean(0), atol=1e-6)
@@ -211,7 +211,7 @@ def test_sample_batch():
     tracks, _ = bd.prepare([fake_raw(12000 + 500 * i, i) for i in range(4)])
     rng = np.random.default_rng(0)
     for _ in range(20):
-        b = bd.sample_batch(tracks, 16, 200, rng)
+        b = bd.sample_batch(tracks, 16, 200, rng, match_frac=0)
         assert b["fast"].shape == (16, 400, F) and b["slow"].shape == (16, 40, 6 * F)
         assert b["now"].shape == (16, 40, bd.N_DESC) and b["next"].shape == (16, 80, bd.N_DESC)
         tid, t0 = b["track"].numpy(), b["t0"].numpy()
@@ -267,7 +267,7 @@ def test_e0_loader_and_end_to_end_step():
     if not paths:
         pytest.skip("local E0 signals not present")
     from jammer.eval_body import retrieval
-    from jammer.train_body import Heads, info_nce
+    from jammer.train_body import Heads, info_nce, reference_input
 
     tracks, _ = bd.prepare([bd.load_track(paths[0])])
     t = tracks[0]
@@ -276,8 +276,82 @@ def test_e0_loader_and_end_to_end_step():
     body, heads = Body(12, 72), Heads()
     out = body.unroll(b["fast"], b["slow"])
     zn, zx = heads.observe(out["q"][:, 200:], 0.1)
-    loss, _ = info_nce(zx, heads.enc_next(b["next"]), heads.scales()[1])
+    loss, _ = info_nce(zx, heads.enc_next(b["next"]), heads.scales()[1], bd.near_mask(b["track"], b["t0"]))
     loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in body.parameters())
-    r = retrieval(body, heads, tracks, mode="burnin", hop_s=20.0)
+    cfg = dict(noise=0.1, next_target="delta", reference=None)
+    r = retrieval(body, heads, tracks, cfg, mode="burnin", hop_s=20.0)
     assert 0 <= r["same"]["next_top1"] <= 1 and r["n"] > 5
+    assert r["matched"]["next_n_cand"] <= 17 and r["matched"]["next_n_cand"] <= r["same"]["next_n_cand"]
+    for kind, n_in in (("fast", 12), ("full", 84)):
+        ref = Heads(n_in)
+        x = reference_input(b, kind)
+        assert x.shape == (8, 100 if kind == "fast" else 200, n_in)
+        assert ref.embed(x)[0].shape == (8, 64)
+        assert retrieval(None, ref, tracks, {**cfg, "reference": kind}, hop_s=20.0)["n"] == r["n"]
+
+
+def test_next_delta_target():
+    tracks, _ = bd.prepare([fake_raw(6000, 0)])
+    t, t0 = tracks[0], 1200
+    raw, delta = bd.music_next(t, t0, delta=False), bd.music_next(t, t0)
+    np.testing.assert_allclose(raw - delta, np.broadcast_to(bd.music_now(t, t0).mean(0), raw.shape), atol=1e-6)
+
+
+def test_neighbour_table_and_matched_batches():
+    # a track made of repeating 20 s sections, so present-matched windows exist
+    r = np.random.default_rng(0)
+    level = np.repeat(r.normal(size=(5, F)) * 3, 1000, axis=0)  # 5 sections of 20 s
+    raw = dict(name="rep", fast=(np.tile(level, (4, 1)) + r.normal(size=(20000, F))).astype(np.float32), slow=None, labels={}, drops=[])
+    tracks, _ = bd.prepare([raw, fake_raw(9000, 1)])
+    t = tracks[0]
+    G = bd.n_grid(t)
+    assert t["summ"].shape == (G, 2 * bd.N_DESC) and t["nbr"].shape == (G, bd.NBR_K)
+    # summary = mean / std of the now view, standardised
+    g = 37
+    now = bd.music_now(t, bd.grid_frame(g))
+    _, stats = bd.prepare([raw, fake_raw(9000, 1)])
+    np.testing.assert_allclose(t["summ"][g] * stats["summ_std"] + stats["summ_mean"], np.r_[now.mean(0), now.std(0)], atol=1e-4)
+    gap = bd.MIN_GAP // bd.GRID
+    for a in (5, 60, 150):
+        nb = t["nbr"][a]
+        nb = nb[nb >= 0]
+        pts = np.sort(np.r_[a, nb])
+        assert len(nb) >= 3 and (np.diff(pts) >= gap).all()
+        # the nearest neighbour sits in the same section type as the anchor
+        d_nb = np.linalg.norm(t["summ"][nb[0]] - t["summ"][a])
+        assert d_nb <= np.median(np.linalg.norm(t["summ"] - t["summ"][a], axis=1))
+    rng = np.random.default_rng(1)
+    b = bd.sample_batch(tracks, 16, 200, rng, match_frac=0.5, match_group=4)
+    assert b["fast"].shape[0] == 16
+    tid, t0 = b["track"][:8].numpy(), b["t0"][:8].numpy()
+    for grp in (slice(0, 4), slice(4, 8)):  # each group: >= 12 s apart within a track
+        for i in set(tid[grp]):
+            ts = np.sort(t0[grp][tid[grp] == i])
+            assert (np.diff(ts) >= bd.MIN_GAP).all()
+    m = bd.near_mask(b["track"], b["t0"])
+    assert m.shape == (16, 16) and not m.diagonal().any() and torch.equal(m, m.T)
+
+
+def test_observer_modes():
+    from jammer.train_body import Heads
+
+    torch.manual_seed(0)
+    q = torch.randn(4, 200, N_COORD).cumsum(1) * 0.05
+    pose = torch.randn(4, 1, N_COORD)
+    for mode, blind in (("demean", True), ("velocity", True), ("raw", False)):
+        h = Heads(observe=mode).eval()
+        with torch.no_grad():
+            a, b = h.observe(q, 0.0)[0], h.observe(q + pose, 0.0)[0]
+        assert a.shape == (4, 64)
+        assert torch.allclose(a, b, atol=1e-5) == blind  # blind to a static pose offset
+
+
+def test_spectrum_bands():
+    from jammer.eval_body import spectrum
+
+    t = np.arange(50 * 100) / 50
+    q = np.stack([np.sin(2 * np.pi * 0.5 * t), 2 * np.sin(2 * np.pi * 2 * t)], 1)
+    share, wstd = spectrum(q)
+    np.testing.assert_allclose(share, [0, 0.2, 0.8, 0], atol=1e-3)
+    assert abs(wstd - (np.sqrt(0.5) + np.sqrt(2)) / 2) < 0.01
