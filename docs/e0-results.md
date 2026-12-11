@@ -1,5 +1,4 @@
 # E0 results — do the signals exist?
-
 **Verdict: pass on "structured, not noise"; no anticipation.** Surprise and
 entropy are structured at beat, phrase and section timescales, but around
 drops they are *change detectors with a ~4 s decay*, not predictors. What
@@ -21,7 +20,7 @@ frames < t plus, via the delay pattern, coarser codebooks up to frame t+k−1
 (≤ 40 ms). EnCodec's encoder sees 3.73 frames (75 ms) of future audio. Total
 fixed latency ≤ 120 ms; nothing else looks ahead.
 
-| track | audio | encode | LM | total | drops found (s) |
+| track | audio | encode | LM | total (incl. load) | drops found (s) |
 |---|---|---|---|---|---|
 | bandulu_living_death | 281 s | 31 s | 83 s | 119 s | 41.4, 85.4, 106.7, 190.7, 213.4, 266.7 |
 | blokone_ghosts | 426 s | 44 s | 128 s | 179 s | 98.1, 305.4 |
@@ -29,28 +28,25 @@ fixed latency ≤ 120 ms; nothing else looks ahead.
 | cubicle_there_are_days | 485 s | 52 s | 154 s | 214 s | 170.7, 335.0 |
 | prism_voyage_to_pluto | 288 s | 30 s | 87 s | 123 s | 21.5, 66.0, 197.7 |
 | redmann_scorpion | 419 s | 44 s | 124 s | 174 s | 28.2, 260.1 |
-
-About 0.42× real time end to end (3.3 s per 30 s LM window).
+About 0.42× real time (3.3 s per 30 s LM window).
 
 ## Sanity checks (`pytest -s tests/`)
 
 - Causality: replacing audio after frame T with noise changes nothing before
-  T − latency (max |Δ| = 0 for nll, entropy, hidden; acoustic features exact).
-- Delay/conditioning handling: tokens generated greedily by the library's own
-  unconditional `generate` are the argmax of our teacher-forced distributions
-  at 100 % of positions in all 4 codebooks; on sampled tokens nll ≈ entropy.
-- Surprise, nats/frame summed over codebooks (uniform = 30.5): real music
-  **12.95**, same tokens shuffled in time **25.39**, codebooks 2–4 misaligned
-  by one frame 18.29.
-- White noise scores 12.60 (σ=0.1; 18.2 at σ=0.5, 3.2 at σ=0.01), i.e. *not*
-  above music: EnCodec maps it to 5–9 distinct codebook-1 tokens, so codebook
-  1 is trivially predictable (0.5 nats) while 2–4 are near-random. Not a bug.
+  T − latency (max |Δ| = 0 for nll, entropy, hidden, acoustic features).
+- Delay/conditioning: tokens from the library's own greedy unconditional
+  `generate` are the argmax of our distributions at 100 % of positions in all
+  codebooks; on sampled tokens nll ≈ entropy.
+- Surprise, nats/frame over 4 codebooks (uniform 30.5): real music **12.95**,
+  shuffled in time **25.39**, codebooks 2–4 misaligned by one frame 18.29.
+- White noise scores 12.60 (σ=0.1; 18.2 at σ=0.5), *not* above music: EnCodec
+  maps it to 5–9 codebook-1 tokens, so codebook 1 is trivial (0.5 nats) and
+  2–4 near-random. Not a bug.
 
 ## Observations
 
 ![drop-aligned](img/e0_drop_aligned.png)
-![the storm](img/e0_blokone_the_storm.png)
-![voyage to pluto](img/e0_prism_voyage_to_pluto.png)
+![the storm](img/e0_blokone_the_storm.png) ![voyage to pluto](img/e0_prism_voyage_to_pluto.png)
 
 1. **Structured, not noise.** Raw surprise is beat-locked (autocorrelation
    0.25–0.49 at one beat or half-bar lag; flux has 0.7–0.9). About half the
@@ -79,7 +75,7 @@ About 0.42× real time end to end (3.3 s per 30 s LM window).
 
 ## Caveats
 
-18 drops from 6 tracks of two labels, not independent within a track, so the
-sem is optimistic. The detector misses soft entries and fires on post-fill
+18 drops, 6 tracks, two labels, not independent within a track (sem is
+optimistic). The detector misses soft entries and fires on post-fill
 re-entries. The regression is linear and instantaneous. Hidden states are
-untested (E1); E0 only says scalar surprise/entropy alone do not anticipate.
+untested (E1): E0 only says scalar surprise/entropy alone do not anticipate.
