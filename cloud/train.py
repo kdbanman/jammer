@@ -1,0 +1,203 @@
+"""Stage 3: pack the features and train the four forecasting models.
+
+    modal run cloud/train.py::pack
+    modal run --detach cloud/train.py::main          # 4 models x 3 seeds
+Each run writes runs/<model>_s<seed>/{ckpt.pt, log.json, pred.npz}."""
+
+import json
+import os
+
+import modal
+
+app = modal.App("jammer-train")
+vol = modal.Volume.from_name("jammer-data")
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("torch==2.5.1", "numpy", "scipy", "librosa")
+    .add_local_dir("src/jammer", "/root/jammer")
+)
+PACK = "/data/pack"
+CROP, BATCH = 1024, 32
+EPOCHS = {"A-short": 60, "L-short": 60, "A-long": 120, "L-long": 120}
+LR = {"A-short": 1e-3, "L-short": 1e-3, "A-long": 3e-4, "L-long": 3e-4}
+
+
+@app.function(image=image, volumes={"/data": vol}, timeout=3600, cpu=4, memory=16384)
+def pack_remote():
+    """One array per feature over all tracks, plus train-split statistics."""
+    import numpy as np
+    from jammer import corpus as C, forecast as F
+
+    corpus = json.load(open("/data/corpus.json"))
+    rows = C.split_by_artist(corpus["tracks"])
+    tracks = [(str(x["id"]), x["split"]) for x in sorted(rows, key=lambda x: x["id"])]
+    tracks += [("case/" + f[:-4], "case") for f in corpus["case"]]
+    tracks = [(n, s) for n, s in tracks if os.path.exists(f"/data/feat5/{n}.npz") and os.path.exists(f"/data/labels/{n}.npz")]
+    lens = [len(np.load(f"/data/feat5/{n}.npz")["rms_db"]) for n, _ in tracks]
+    N = sum(lens)
+    os.makedirs(PACK, exist_ok=True)
+    ac = np.zeros((N, 69), np.float32)
+    lm = np.zeros((N, 8), np.float32)
+    h = np.lib.format.open_memmap(f"{PACK}/h.npy", "w+", np.float16, (N, 2048))
+    index, off = [], 0
+    hs, hss, hn = np.zeros(2048), np.zeros(2048), 0
+    for (name, split), n in zip(tracks, lens):
+        d = np.load(f"/data/feat5/{name}.npz")
+        lab = np.load(f"/data/labels/{name}.npz")
+        ac[off : off + n] = F.acoustic(d)
+        lm[off : off + n] = np.concatenate([d["nll"], d["entropy"]], 1)
+        hh = np.concatenate([d["h_mid"], d["h_last"]], 1)
+        h[off : off + n] = hh
+        if split == "train":
+            hf = hh.astype(np.float64)
+            hs += hf.sum(0)
+            hss += (hf**2).sum(0)
+            hn += n
+        index.append({"name": name, "split": split, "n": n, "off": off, "drops": [float(x) for x in lab["drops"]]})
+        off += n
+    h.flush()
+    tr = np.concatenate([np.arange(t["off"], t["off"] + t["n"]) for t in index if t["split"] == "train"])
+    desc = np.concatenate([ac[:, :64].reshape(N, 8, 8).mean(2), ac[:, 66:67]], 1)
+    hm = hs / hn
+    np.savez(f"{PACK}/stats.npz", ac_mean=ac[tr].mean(0), ac_std=ac[tr].std(0) + 1e-6, lm_mean=lm[tr].mean(0),
+             lm_std=lm[tr].std(0) + 1e-6, d_mean=desc[tr].mean(0), d_std=desc[tr].std(0) + 1e-6,
+             h_mean=hm.astype(np.float32), h_std=(np.sqrt(np.maximum(hss / hn - hm**2, 0)) + 1e-6).astype(np.float32))
+    np.save(f"{PACK}/ac.npy", ac)
+    np.save(f"{PACK}/lm.npy", lm)
+    json.dump(index, open(f"{PACK}/index.json", "w"))
+    vol.commit()
+    from collections import Counter
+    return dict(Counter(t["split"] for t in index)), N
+
+
+def crops(tracks, rng, lead):
+    """One random crop of CROP steps per track, in shuffled batches. The
+    first `lead` steps of a crop that does not start at the track start are
+    masked out of the loss (short models: their summaries are truncated)."""
+    import numpy as np
+    import torch
+
+    order = rng.permutation(len(tracks))
+    for i in range(0, len(order), BATCH):
+        b = [tracks[j] for j in order[i : i + BATCH]]
+        offs = [int(rng.integers(0, max(t["n"] - CROP, 0) + 1)) for t in b]
+        x = {k: np.zeros((len(b), CROP, b[0]["x"][k].shape[1]), b[0]["x"][k].dtype) for k in b[0]["x"]}
+        y = np.zeros((len(b), CROP, 6, 9), np.float32)
+        valid = np.zeros((len(b), CROP, 6), bool)
+        drop = np.zeros((len(b), CROP, 6), np.float32)
+        for r, (t, o) in enumerate(zip(b, offs)):
+            n = min(CROP, t["n"] - o)
+            for k in x:
+                x[k][r, :n] = t["x"][k][o : o + n]
+            y[r, :n], valid[r, :n], drop[r, :n] = t["y"][o : o + n], t["valid"][o : o + n], t["drop"][o : o + n]
+            if o > 0:
+                valid[r, :lead] = False
+        yield tuple({k: torch.from_numpy(v).cuda() for k, v in u.items()} if isinstance(u, dict) else torch.from_numpy(u).cuda()
+                     for u in (x, y, valid, drop))
+
+
+def predict_tracks(model, tracks, amp):
+    """Full-track outputs, one track at a time. Returns per-track
+    (mu, logvar, logit, z) numpy arrays and the mean losses."""
+    import numpy as np
+    import torch
+    from jammer import forecast as F
+
+    model.eval()
+    outs, tot, cnt = [], np.zeros(3), 0.0
+    for t in tracks:
+        x = {k: torch.from_numpy(v)[None].cuda() for k, v in t["x"].items()}
+        with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
+            mu, logvar, logit, z = F.predict(model, x)
+        y, valid, drop = (torch.from_numpy(t[k])[None].cuda() for k in ("y", "valid", "drop"))
+        w = float(valid.sum())
+        tot += w * np.array([float(v) for v in F.loss_fn(mu, logvar, logit, y, valid, drop)])
+        cnt += w
+        outs.append(tuple(u[0].float().cpu().numpy() for u in (mu, logvar, logit, z)))
+    return outs, tot / max(cnt, 1)
+
+
+@app.function(image=image, volumes={"/data": vol}, gpu="T4", cpu=4, memory=40960, timeout=3 * 3600)
+def train(name, seed, epochs=0):
+    import time
+
+    import numpy as np
+    import torch
+    from jammer import forecast as F
+    from jammer.pack import load_tracks
+
+    t0 = time.time()
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    lm = F.MODELS[name][1]
+    amp = name.endswith("long")
+    tracks = load_tracks(PACK, lm)
+    tr = [t for t in tracks if t["split"] == "train"]
+    va = [t for t in tracks if t["split"] == "val"]
+    print(name, seed, len(tr), "train tracks, loaded in", round(time.time() - t0), "s", flush=True)
+    model = F.build(name, tr[0]["x"]["ac"].shape[1]).cuda()
+    epochs = epochs or EPOCHS[name]
+    steps = epochs * -(-len(tr) // BATCH)
+    opt = torch.optim.AdamW(model.parameters(), lr=LR[name], weight_decay=0.05)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, LR[name], total_steps=steps, pct_start=0.05, anneal_strategy="cos")
+    scaler = torch.amp.GradScaler(enabled=amp)
+    lead = max(F.SPANS) if name.endswith("short") else 0
+    best, best_state, log = float("inf"), None, []
+    for ep in range(epochs):
+        model.train()
+        run, nb = np.zeros(3), 0
+        for x, y, valid, drop in crops(tr, rng, lead):
+            with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
+                mu, logvar, logit, _ = model(x)
+            loss, g, b = F.loss_fn(mu, logvar, logit, y, valid, drop)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(opt)
+            scaler.update()
+            sched.step()
+            run += [float(loss), float(g), float(b)]
+            nb += 1
+        if ep % 2 == 1 or ep == epochs - 1:
+            _, v = predict_tracks(model, va, amp)
+            log.append({"epoch": ep + 1, "train": (run / nb).tolist(), "val": v.tolist(), "s": time.time() - t0})
+            print(log[-1], flush=True)
+            if v[0] < best:
+                best, best_state = v[0], {k: p.detach().clone() for k, p in model.state_dict().items()}
+    model.load_state_dict(best_state)
+    out = f"/data/runs/{name}_s{seed}"
+    os.makedirs(out, exist_ok=True)
+    torch.save(best_state, f"{out}/ckpt.pt")
+    ev = [t for t in tracks if t["split"] in ("val", "test", "case")]
+    outs, _ = predict_tracks(model, ev, amp)
+    np.savez(f"{out}/pred.npz", names=np.array([t["name"] for t in ev]), n=np.array([t["n"] for t in ev]),
+             mu=np.concatenate([o[0] for o in outs]).astype(np.float16),
+             logvar=np.concatenate([o[1] for o in outs]).astype(np.float16),
+             logit=np.concatenate([o[2] for o in outs]).astype(np.float16))
+    res = {"model": name, "seed": seed, "best_val": best, "epochs": epochs, "seconds": time.time() - t0,
+           "params": sum(p.numel() for p in model.parameters()), "log": log}
+    json.dump(res, open(f"{out}/log.json", "w"))
+    vol.commit()
+    return {k: v for k, v in res.items() if k != "log"}
+
+
+@app.function(image=image, volumes={"/data": vol}, timeout=6 * 3600)
+def train_all(models, seeds, epochs=0):
+    jobs = [(m, s, epochs) for m in models for s in seeds]
+    out = []
+    for r in train.starmap(jobs, return_exceptions=True):
+        print(r, flush=True)
+        out.append(repr(r) if isinstance(r, Exception) else r)
+    return out
+
+
+@app.local_entrypoint()
+def pack():
+    print(pack_remote.remote())
+
+
+@app.local_entrypoint()
+def main(models: str = "A-short,L-short,A-long,L-long", seeds: str = "0,1,2", epochs: int = 0):
+    for r in train_all.remote(models.split(","), [int(s) for s in seeds.split(",")], epochs):
+        print(r)
