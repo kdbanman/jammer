@@ -67,15 +67,14 @@ About 0.42× real time (3.3 s per 30 s LM window).
    same instant; R² 0.13–0.76; surprise~RMS r = −0.01…+0.62, surprise~flux
    −0.37…+0.14): the pre-drop rise shrinks to +0.29 ± 0.20 (−4…−1 s) and
    +0.46 ± 0.20 (last second), about two sem. The clear residual is *at* the
-   drop: +0.70 ± 0.22 in 0…1 s, gone by ~4 s. Reactive. The bump at −10 s is
-   the breakdown/fill onset in several tracks, also reactive.
+   drop: +0.70 ± 0.22 in 0…1 s, gone by ~4 s. Reactive, as is the bump at
+   −10 s (breakdown/fill onsets in several tracks).
 6. **Codebook 1 vs 2–4**: same shape. Codebook 1 is higher through the whole
    pre-drop stretch (+0.5–0.6 vs +0.2–0.4 from −20 s: breakdowns are less
    predictable than grooves); its residual is no earlier than the rest.
 
 ## Caveats
 
-18 drops, 6 tracks, two labels, not independent within a track (sem is
-optimistic). The detector misses soft entries and fires on post-fill
-re-entries. The regression is linear and instantaneous. Hidden states are
-untested (E1): E0 only says scalar surprise/entropy alone do not anticipate.
+18 drops, 6 tracks, two labels, not independent (sem is optimistic). The
+detector misses soft entries and fires on post-fill re-entries. The regression
+is linear and instantaneous. Hidden states are untested (that is E1).
