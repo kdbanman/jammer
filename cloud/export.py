@@ -158,6 +158,77 @@ def export_remote(long_model=""):
     return manifest, open(TOKEN_FILE).read().strip()
 
 
+FAST_COLUMNS = ["band0", "band1", "band2", "band3", "band4", "band5", "band6", "band7", "flux",
+                "rms_db", "lowband_db", "log_centroid", "nll", "entropy"]
+FAST_NOTE = ("fast/<name>.npy: float16 [T50, 14] at 50 Hz, row f = EnCodec frame f (audio [f/50, (f+1)/50) s). "
+             "Columns 0-8 are the descriptor d z-scored with the 5 Hz train statistics (flux not pooled); the rest are raw. "
+             "NOT shifted: the acoustic columns use audio up to the end of frame f; nll and entropy depend on audio up to "
+             "about 120 ms after the frame start (tokeniser lookahead + delay pattern), so delay them by 6 frames for causal use.")
+
+
+def make_shards(kind):
+    import tarfile
+
+    files = sorted(os.path.join(r, f) for r, _, fs in os.walk(f"{X}/{kind}") for f in fs)
+    shards, group, size, k = [], [], 0, 0
+    for f in files + [None]:
+        if f is None or (group and size + os.path.getsize(f) > SHARD - (1 << 20)):
+            path = f"{X}/shards/{kind}-{k:03d}.tar"
+            with tarfile.open(path, "w") as tar:
+                for g in group:
+                    tar.add(g, arcname=os.path.relpath(g, X))
+            shards.append({"path": os.path.relpath(path, X), "files": len(group)})
+            group, size, k = [], 0, k + 1
+        if f:
+            group.append(f)
+            size += os.path.getsize(f)
+    return shards
+
+
+@app.function(image=image, volumes={"/data": vol}, cpu=8, memory=8192, timeout=2 * 3600)
+def export_fast():
+    """Adds the 50 Hz arrays (own shards) and audio URLs to an existing export."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+    from jammer.analysis import centroid
+    from jammer.pooled import FLOOR_DB
+
+    st = np.load("/data/pack/stats.npz")
+    index = json.load(open(f"{X}/index.json"))
+    index = index["tracks"] if isinstance(index, dict) else index
+    os.makedirs(f"{X}/fast/case", exist_ok=True)
+
+    def one(t):
+        d = np.load(f"/data/feat50/{t['name']}.npz")
+        logmel = np.maximum(d["logmel"].astype(np.float32), FLOOR_DB)
+        desc = np.concatenate([logmel.reshape(len(logmel), 8, 8).mean(2), d["flux"][:, None]], 1)
+        fast = np.concatenate([(desc - st["d_mean"]) / st["d_std"], 20 * np.log10(d["rms"] + 1e-5)[:, None],
+                               np.maximum(d["lowband"], FLOOR_DB)[:, None], np.log(centroid(logmel) + 1.0)[:, None],
+                               d["nll"].sum(1)[:, None], d["entropy"].sum(1)[:, None]], 1)
+        np.save(f"{X}/fast/{t['name']}.npy", fast.astype(np.float16))
+
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(one, index))
+    for t in index:
+        if t.get("jamendo_id"):
+            t["audio_url"] = f"https://prod-1.storage.jamendo.com/?trackid={t['jamendo_id']}&format=mp32"
+    json.dump({"fast_columns": FAST_COLUMNS, "fast_note": FAST_NOTE, "tracks": index}, open(f"{X}/index.json", "w"))
+    readme = open(f"{X}/README.md").read().split("\nfast/")[0].rstrip() + "\n\nfast/<name>.npy (shards/fast-*.tar)\n  " + FAST_NOTE + \
+        "\nindex.json is now {fast_columns, fast_note, tracks: [...]}; tracks[i].audio_url is the Jamendo MP3 (case tracks: see docs/e0-tracks.md).\n"
+    open(f"{X}/README.md", "w").write(readme)
+    man = json.load(open(f"{X}/manifest.json"))
+    keep = [f for f in man["files"] if not f["path"].startswith("shards/fast-") and f["path"] not in ("index.json", "README.md")]
+    new = make_shards("fast") + [{"path": "index.json"}, {"path": "README.md"}]
+    for e in new:
+        e["bytes"] = os.path.getsize(f"{X}/{e['path']}")
+        e["sha256"] = sha256(f"{X}/{e['path']}")
+    man["files"] = keep + new
+    json.dump(man, open(f"{X}/manifest.json", "w"), indent=1)
+    vol.commit()
+    return man
+
+
 @app.function(image=web_image, volumes={"/data": vol}, scaledown_window=120, max_containers=2, timeout=600)
 @modal.asgi_app()
 def files():
@@ -220,3 +291,11 @@ def selftest(url):
 @app.local_entrypoint()
 def test(url: str):
     print(selftest.remote(url))
+
+
+@app.local_entrypoint()
+def fast():
+    m = export_fast.remote()
+    json.dump(m, open("out/e1e2/manifest.json", "w"), indent=1)
+    for f in m["files"]:
+        print(f["path"], f["bytes"], f["sha256"])

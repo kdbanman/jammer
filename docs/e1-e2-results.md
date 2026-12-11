@@ -218,13 +218,15 @@ breakdown", which acoustics already give.
 ## Cost and reproduction
 
 Modal spend for everything (fetch, features, labels, all training including
-the discarded attempts, evaluation, export): **about $11** of the $15 cap.
+the discarded attempts, evaluation, export): **about $11** of the $15 cap
+(Stage 5 below added about $1.5, under a cap raised to $18).
 Features ≈ $3.3; the twelve final training runs ≈ $1; roughly $3.5 went into
 the first, overfitting training attempt and the sweeps.
 
 Exports for downstream work are on the volume under `export/` (per-track
 5 Hz npz with forecasts of L-long seed 0 and A-short seed 1, labels, index,
-checkpoints, tar shards with sha256 in `manifest.json`; layout in
+checkpoints, a 50 Hz array per track in its own shards, tar shards with
+sha256 in `manifest.json`; layout in
 `export/README.md`, written by `cloud/export.py`). A token-guarded,
 scale-to-zero endpoint serves them with HTTP range support; its URL and
 token are not in the repo.
@@ -239,5 +241,88 @@ modal run --detach cloud/train.py::main --models A-short,L-short
 modal run --detach cloud/train.py::main --models A-long,L-long
 modal run cloud/evaluate.py                     # out/e1e2/results.json, docs/img/e1e2_*.png
 PYTHONPATH=src python -m jammer.report out/e1e2/results.json
-modal run cloud/export.py && modal deploy cloud/export.py
+modal run cloud/export.py && modal run cloud/export.py::fast && modal deploy cloud/export.py
+# Stage 5
+modal run --detach cloud/grid.py::main && modal run cloud/train.py::grid
+modal run --detach cloud/train.py::main --models A-short+grid,L-short+grid
+modal run --detach cloud/train.py::main --models A-long+grid,L-long+grid
+modal run cloud/evaluate.py::grid
 ```
+
+## Stage 5 — is the missing ingredient metrical time? (oracle test)
+
+**Verdict: mostly no.** Drops in this corpus do sit on the bar grid, so the
+hypothesis is alive as a fact about the music. But handing the models an
+*oracle* beat / bar / phrase position changes almost nothing: forecast R²
+and drop detection are unchanged, the build-conditional test stays null,
+and only the timing of predicted drop mass sharpens slightly (expected
+timing error −0.2 to −0.3 s out of about 10 s).
+
+**Grid** (`cloud/grid.py`, `src/jammer/grid.py`). Beats and downbeats from
+`beat_this` (final0 checkpoint, no DBN) on the whole track, i.e. non-causal;
+250× real time on a T4. Beats are numbered on a steady grid (period refined
+by regression, so beatless breakdowns do not lose count). A grid is *clean*
+if ≥ 90 % of beat intervals are within 10 % of a whole number of periods,
+≥ 90 % of downbeats share one phase modulo 4 beats, and beats span ≥ 80 % of
+the track. **584 of 2,006 tracks (29 %) are clean** (train 492, val 40,
+test 51, case 1). Tempo is rarely the problem (median stability 0.98); the
+downbeat phase is (median agreement 0.68): the tracker, or the music,
+changes its mind about where "one" is in most of these tracks.
+
+**Data fact, no model** (786 drops in the clean tracks, all splits):
+
+| drop onset lands… | observed | chance |
+|---|---|---|
+| within 1/8 bar of a downbeat | 65 % | 25 % |
+| on a multiple of 4 / 8 / 16 / 32 bars from the first downbeat | 54 / 34 / 17 / 8 % | 25 / 12.5 / 6.3 / 3.1 % |
+| a multiple of 4 / 8 / 16 / 32 bars after the previous drop (368 gaps) | 61 / 45 / 24 / 12 % | same |
+
+Bars modulo 8 from the first downbeat: 266, 76, 83, 53, 160, 35, 39, 74 drops
+at 0…7. So phrase position carries real information (about 2.7× chance at 8
+bars, 3.6× relative to the previous drop), but two thirds of drops are *not*
+on an 8-bar boundary of our grid, which bounds what any phrase counter can do
+here. Some of that is detector timing and grid error.
+
+**Models.** 19 extra inputs per step: tempo; sin/cos of beat phase, bar
+phase and bars-since-first-downbeat modulo 8, 16, 32; sin/cos of
+bars-since-the-last-large-change modulo 8, 16, 32 (change = causal event:
+the 2 s low-band mean moves ≥ 8 dB against the 8 s before; usable one step
+after detection) and that count itself; a clean flag. All zero for tracks
+without a clean grid. A-short+grid, L-short+grid and the long models on top
+of them were trained exactly like their counterparts (all tracks, same
+seeds). Val loss over all tracks improves by about 0.004 for each.
+
+Results on the **51 clean-grid test tracks** (68 drops in 33 tracks), grid
+minus no-grid, 95 % CI over tracks:
+
+| | A-short | L-long |
+|---|---|---|
+| mean R² (0.243 / 0.298 without grid) | +0.000 [−0.004, 0.004] | −0.003 [−0.006, 0.002] |
+| drop AUROC, (0,1] | −0.001 [−0.010, 0.008] | −0.002 [−0.007, 0.003] |
+| drop AUROC, (4,8] | +0.007 [−0.001, 0.016] | −0.004 [−0.013, 0.004] |
+| drop AUROC, (8,16] | +0.014 [0.002, 0.025] | −0.001 [−0.010, 0.008] |
+| build firing → drop within 8 s, AUROC (1,989 steps) | −0.014 [−0.048, 0.024] | +0.007 [−0.012, 0.025] |
+| last build before a drop (25) vs unresolved (84), AUROC | +0.009 [−0.025, 0.046] | −0.011 [−0.037, 0.016] |
+| timing: log q(true window), 2,524 steps in the 8 s before drops | +0.056 [0.026, 0.083] | +0.034 [0.005, 0.067] |
+| timing: expected absolute error (s) | −0.27 [−0.38, −0.14] | −0.19 [−0.33, −0.08] |
+| repetition (35 pairs): R² second − first occurrence | −0.020 [−0.035, −0.004] | −0.009 [−0.037, 0.024] |
+
+Timing sharpness: q is the six per-window drop probabilities normalised to
+sum to one. Absolute levels: log q(true window) is −2.61 for a prior
+proportional to window length, −2.29 / −2.23 for A-short without / with
+grid, −2.33 / −2.29 for L-long; expected absolute error 12.7 s for the
+prior, 10.4 / 10.1 s and 10.7 / 10.5 s. In other words, in the last 8 s
+before a drop every model still puts most of its drop mass on the 8–32 s
+windows, and the grid moves that by a few percent. AP differences are
+within noise, with small losses in the (0,1] window for the LM models
+(L-long −0.014 [−0.030, −0.002]). L-short and A-long behave like A-short
+(`out/e1e2/report_grid.md` after `modal run cloud/evaluate.py::grid`).
+
+**Reading.** Knowing the bar and phrase position is not what stops these
+models from anticipating drops. The one consistent gain, a slightly sharper
+"when", is real but tiny, and it appears with or without LM state or long
+context. Caveats: only 492 training tracks carry grid inputs; the test set
+is 51 tracks and 68 drops; phrase position is counted from the first
+downbeat and from causal low-band changes, which may not be the phrase
+origin a listener uses; `beat_this` ran without its DBN. The grid inputs
+were not added to the exports.

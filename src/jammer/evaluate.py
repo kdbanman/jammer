@@ -177,6 +177,51 @@ def aligned(tracks, preds, pre=30.0, post=10.0):
     return out
 
 
+# 4b. timing sharpness -----------------------------------------------------------
+
+def timing(tracks, preds, W):
+    """In the 8 s before each drop: how much of the predicted drop mass is in
+    the right window? q = per-window drop probabilities normalised over the
+    six windows; reports mean log q[true window] and the expected absolute
+    timing error (s, window midpoints). `prior` = window lengths as q."""
+    mid = np.array([(a + b) / 2 for a, b in WINDOWS])
+    rows = []  # (track, step, true window, lead)
+    for i, t in enumerate(tracks):
+        now = (np.arange(t["n"]) + 1) / RATE
+        for d in t["drops"]:
+            for j in np.flatnonzero((now >= d - 8) & (now < d) & (np.arange(t["n"]) >= 10)):
+                lead = d - now[j]
+                rows.append((i, j, next(w for w, (a, b) in enumerate(WINDOWS) if a < lead <= b), lead))
+    tix = np.array([r[0] for r in rows])
+    onehot = np.zeros((len(tracks), len(rows)), np.float32)
+    onehot[tix, np.arange(len(rows))] = 1
+    true, lead = np.array([r[2] for r in rows]), np.array([r[3] for r in rows])
+
+    def stats(q):
+        ll = np.log(q[np.arange(len(rows)), true] + 1e-9)
+        err = (q * np.abs(mid[None] - lead[:, None])).sum(1)
+        return onehot @ ll, onehot @ err
+
+    cnt = onehot.sum(1)
+    out, boots = {"n_steps": len(rows)}, {}
+    prior = np.array([b - a for a, b in WINDOWS], np.float64)
+    allq = {"prior": [np.tile(prior / prior.sum(), (len(rows), 1))]}
+    for m in preds:
+        allq[m] = []
+        for runs in preds[m]:
+            p = np.array([sigmoid(runs[i][2][j]) for i, j, _, _ in rows], np.float64)
+            allq[m].append(p / p.sum(1, keepdims=True))
+    for m, qs in allq.items():
+        ll, err = np.mean([stats(q) for q in qs], 0)
+        b = np.stack([(W @ ll) / (W @ cnt), (W @ err) / (W @ cnt)], 1)
+        boots[m] = b
+        out[m] = {"loglik": summarise(ll.sum() / cnt.sum(), b[:, 0]), "abs_err_s": summarise(err.sum() / cnt.sum(), b[:, 1])}
+    out["diff"] = {f"{a} - {b}": {"loglik": summarise(out[a]["loglik"]["value"] - out[b]["loglik"]["value"], boots[a][:, 0] - boots[b][:, 0]),
+                                  "abs_err_s": summarise(out[a]["abs_err_s"]["value"] - out[b]["abs_err_s"]["value"], boots[a][:, 1] - boots[b][:, 1])}
+                   for a, b in PAIRS if a in preds and b in preds}
+    return out
+
+
 # 5. repeated sections ---------------------------------------------------------
 
 def repetition(tracks, preds, W, tail=2.0):
@@ -239,6 +284,7 @@ def evaluate(tracks, preds, B=1000):
             "tracks_with_drops": int(sum(len(t["drops"]) > 0 for t in tracks)),
             "windows": WINDOWS, "r2": r2(tracks, preds, W), "drops": drops(tracks, preds, W[:300]),
             "conditional": conditional(tracks, preds, W), "aligned": aligned(tracks, preds),
+            "timing": timing(tracks, preds, W),
             "repetition": repetition(tracks, preds, W)}
 
 

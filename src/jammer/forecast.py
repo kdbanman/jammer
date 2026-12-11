@@ -90,14 +90,17 @@ def _summary(a):
     return summarise(torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32))[None])[0].numpy().astype(np.float16)
 
 
-def inputs(ac_z, lm_z=None, h_z=None):
+def inputs(ac_z, lm_z=None, h_z=None, extra=None):
     """Model inputs for one track, with the availability shift applied.
     ac_z[T, 69], lm_z[T, 8], h_z[T, 2048] are z-scored features at their
     nominal steps. Returns a dict whose row t is usable at step t:
     "ac" = summaries (last 1 / 4 / 16 s) of the acoustic features plus two
     elapsed-time features, "lm" = the same summaries of nll / entropy,
-    "h" = the LM hidden states (mid and last layer)."""
+    "h" = the LM hidden states (mid and last layer). `extra[T, n]` (already
+    aligned to forecast steps, e.g. the oracle grid features) is appended to "ac"."""
     x = {"ac": np.concatenate([_summary(shift(ac_z)), time_features(len(ac_z)).astype(np.float16)], 1)}
+    if extra is not None:
+        x["ac"] = np.concatenate([x["ac"], extra.astype(np.float16)], 1)
     if lm_z is not None:
         x["lm"] = _summary(shift(lm_z))
         x["h"] = shift(h_z)
@@ -240,12 +243,16 @@ MODELS = ["A-short", "L-short", "A-long", "L-long"]
 N_AC = 69 * (1 + 3 * len(SPANS)) + 2
 
 
-def build(name, n_ac=N_AC, **kw):
+def build(name, n_ac=None, **kw):
     """A-/L- = acoustic inputs only / plus frozen LM features; -short = MLP,
     -long = that MLP (to be loaded from a trained checkpoint, then frozen)
-    plus the context transformer. `kw` goes to Long."""
+    plus the context transformer; a "+grid" suffix adds the oracle grid
+    inputs (grid.N_GRID). `kw` goes to Long."""
+    from .grid import N_GRID
+
+    n_ac = n_ac or N_AC + (N_GRID if name.endswith("+grid") else 0)
     short = Short(n_ac, lm=name.startswith("L"))
-    return short if name.endswith("short") else Long(short, **kw)
+    return short if "short" in name else Long(short, **kw)
 
 
 @torch.no_grad()

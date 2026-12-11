@@ -83,6 +83,43 @@ def check_pack():
     return len(h), [float((np.abs(h[a:b:50]).max(1) == 0).mean()) for a, b in zip(edges[:-1], edges[1:])]
 
 
+@app.function(image=image, volumes={"/data": vol}, timeout=3600, cpu=4, memory=8192)
+def pack_grid():
+    """grid.npy [N, 19] aligned with the pack, and per-track grid quality
+    plus the bar positions of the labelled drops (grid_meta.json)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+    from jammer import grid as G
+
+    index = json.load(open(f"{PACK}/index.json"))
+    ac = np.load(f"{PACK}/ac.npy", mmap_mode="r")
+    out = np.zeros((len(ac), G.N_GRID), np.float32)
+
+    def one(t):
+        path = f"/data/grid/{t['name']}.npz"
+        if not os.path.exists(path):
+            return t["name"], {"clean": False, "missing": True}
+        d = np.load(path)
+        f, info = G.features(d["beats"].astype(np.float64), d["downbeats"].astype(np.float64),
+                             np.asarray(ac[t["off"] : t["off"] + t["n"], 65]))
+        out[t["off"] : t["off"] + t["n"]] = f
+        if info["clean"]:
+            info["drop_bars"] = G.drop_phases(d["beats"].astype(np.float64), info["first"], t["drops"]).tolist()
+        return t["name"], info
+
+    with ThreadPoolExecutor(8) as ex:
+        meta = dict(ex.map(one, index))
+    np.save(f"{PACK}/grid.npy", out)
+    json.dump(meta, open(f"{PACK}/grid_meta.json", "w"))
+    vol.commit()
+    split = {t["name"]: t["split"] for t in index}
+    q = {k: np.percentile([m.get(k, 0) for m in meta.values()], [10, 25, 50, 75]).round(3).tolist()
+         for k in ("stable", "phase_agree", "coverage", "tempo")}
+    return q, {s: [sum(1 for n, m in meta.items() if split[n] == s and m["clean"]), sum(1 for n in meta if split[n] == s)]
+            for s in ("train", "val", "test", "case")}
+
+
 def crops(tracks, rng, lead):
     """One random crop of CROP steps per track, in shuffled batches. The
     first `lead` steps of a crop that does not start at the track start are
@@ -142,19 +179,20 @@ def run_training(name, seed, epochs=0, tag="", kw=None):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     lm = name.startswith("L")
-    amp = name.endswith("long")
-    tracks = load_tracks(PACK, lm)
+    amp = "long" in name
+    base, suffix = name.split("+")[0], name[len(name.split("+")[0]):]
+    tracks = load_tracks(PACK, lm, grid=name.endswith("+grid"))
     tr = [t for t in tracks if t["split"] == "train"]
     va = [t for t in tracks if t["split"] == "val"]
     print(name, seed, len(tr), "train tracks, loaded in", round(time.time() - t0), "s", flush=True)
     kw = (LONG_KW if kw is None else kw) if amp else {}
     model = F.build(name, **kw).cuda()
     if amp:  # the long model sits on the trained short model of the same seed
-        model.short.load_state_dict(torch.load(f"/data/runs/{name[0]}-short_s{seed}/ckpt.pt"))
-    epochs = epochs or EPOCHS[name]
+        model.short.load_state_dict(torch.load(f"/data/runs/{name[0]}-short{suffix}_s{seed}/ckpt.pt"))
+    epochs = epochs or EPOCHS[base]
     steps = epochs * -(-len(tr) // BATCH)
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR[name], weight_decay=0.05)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, LR[name], total_steps=steps, pct_start=0.05, anneal_strategy="cos")
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR[base], weight_decay=0.05)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, LR[base], total_steps=steps, pct_start=0.05, anneal_strategy="cos")
     scaler = torch.amp.GradScaler(enabled=amp)
     lead = 20 if lm else 0  # the 4 s mean of the hidden state is truncated at a crop start
     _, v0 = predict_tracks(model, va, amp)
@@ -246,6 +284,11 @@ def sweep(which: str = "short", models: str = "A-long,L-long"):
                 for m in models.split(",") for e in (8,) for raw in (False, True)]
     for r in train_all.remote(jobs):
         print(r)
+
+
+@app.local_entrypoint()
+def grid():
+    print(pack_grid.remote())
 
 
 @app.local_entrypoint()
