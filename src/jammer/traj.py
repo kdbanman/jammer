@@ -23,6 +23,7 @@ def convert(
     out: Path,
     audio: Path | None = None,
     drops: Path | None = None,
+    drop_times: list[float] | None = None,
 ) -> dict:
     d = np.load(npz, allow_pickle=False)
     q = np.asarray(d["q"], dtype="<f4")
@@ -47,6 +48,9 @@ def convert(
         "aux": aux_names,
         "bin": out.name + ".bin",
     }
+    # Visuals are delayed by this much so that sound and motion line up.
+    if "audio_lag_s" in d.files:
+        header["audio_lag_s"] = float(d["audio_lag_s"])
     out.parent.mkdir(parents=True, exist_ok=True)
     if audio is not None:
         dst = out.parent / (out.name + audio.suffix)
@@ -55,6 +59,8 @@ def convert(
         header["audio"] = dst.name
     if drops is not None:
         header["drops"] = [float(x) for x in json.loads(drops.read_text())["drops_s"]]
+    if drop_times:
+        header["drops"] = [float(x) for x in drop_times]
     with open(out.with_name(out.name + ".bin"), "wb") as f:
         f.write(q.tobytes())
         for x in aux:
@@ -74,8 +80,10 @@ def main() -> None:
     ap.add_argument("-o", "--out", type=Path, required=True, help="output path stem")
     ap.add_argument("--audio", type=Path, help="audio file to copy next to the output")
     ap.add_argument("--drops", type=Path, help="drops json (drawn as marks on the scrub bar)")
+    ap.add_argument("--drop-times", help="comma-separated drop times in seconds (scrub-bar marks only)")
     args = ap.parse_args()
-    h = convert(args.npz, args.out, args.audio, args.drops)
+    times = [float(x) for x in args.drop_times.split(",")] if args.drop_times else None
+    h = convert(args.npz, args.out, args.audio, args.drops, times)
     print(f"{args.out}.json: {h['frames']} frames x {h['dim']} @ {h['fps']} fps, aux={h['aux']}")
 
 
