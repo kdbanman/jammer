@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jammer · body</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #06070b; color: #aab3c5;
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; }
+  #stage { position: absolute; inset: 0 0 44px 0; display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100%; max-height: 100%; display: block; }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 44px; display: flex; align-items: center;
+    gap: 14px; padding: 0 16px; box-sizing: border-box; border-top: 1px solid #141722; }
+  body.bare #bar { display: none; }
+  body.bare #stage { inset: 0; }
+  button, select { background: none; color: inherit; font: inherit; border: 1px solid #252a3a;
+    border-radius: 3px; padding: 4px 10px; cursor: pointer; }
+  button:hover, select:hover { border-color: #55607c; color: #e4e9f5; }
+  #play { width: 64px; }
+  #scrubwrap { position: relative; flex: 1; height: 20px; cursor: pointer; }
+  #track { position: absolute; left: 0; right: 0; top: 9px; height: 2px; background: #1b1f2c; }
+  #fill { position: absolute; left: 0; top: 9px; height: 2px; background: #8fa3cf; }
+  .drop { position: absolute; top: 4px; width: 1px; height: 12px; background: #c9773e; }
+  #time { min-width: 96px; text-align: right; font-variant-numeric: tabular-nums; }
+  #msg { position: absolute; left: 16px; top: 12px; color: #6b7388; white-space: pre-line; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" width="1280" height="720"></canvas></div>
+<div id="msg"></div>
+<div id="bar">
+  <button id="play">play</button>
+  <div id="scrubwrap"><div id="track"></div><div id="fill"></div></div>
+  <span id="time">0:00.0</span>
+  <select id="morph" title="morphology (keys 1-3)"></select>
+  <select id="traj" title="trajectory"></select>
+</div>
+<script src="body.js"></script>
+<script src="main.js"></script>
+</body>
+</html>
