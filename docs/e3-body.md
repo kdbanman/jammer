@@ -231,3 +231,119 @@ matched (A: 0.45 / 0.81); *now* top-1 0.98 / 0.96. Still no anticipation
 gap. Spectrum (full B; <0.2, 0.2–1, 1–4, >4 Hz; std within 4 s): the_storm
 0.53 / 0.25 / 0.22 / 0.004, 0.33; voyage_to_pluto 0.44 / 0.29 / 0.27 /
 0.007, 0.26.
+
+### Round 4: corpus export, slow variants, accent term, pilot
+
+**Export loader and timing** (`bodydata.load_export_track`,
+`load_export_corpus`; checked on real files by
+`test_export_real_track_timing`).
+
+- 5 Hz row *t* of the export is built from audio before *t*·0.2 s (its
+  descriptor row equals the pooled fast frames [10(t−1), 10t)) and may be
+  shown from (t+1)·0.2 s = frame 10(t+1). The controller first uses
+  `slow[j]` at frame 10(j+1), so **`slow[j]` = export row j, no shift**.
+- `fast/<name>.npy` row f covers audio [f/50, (f+1)/50) s and is not
+  shifted. Lags are now per column (`Body(fast_lags=…)`): **1 frame for the
+  twelve acoustic columns, 6 frames for nll and entropy**. E0 files keep 6
+  for every column. Rollouts of export bodies therefore carry
+  `audio_lag_s = 0.02`.
+- Floors on raw columns: rms_db ≥ −60, lowband_db ≥ 0; then every column is
+  standardised with train statistics (fixed sample of 300 train tracks).
+- Memory: fast files are memory-mapped float16; the slow variant is one
+  float16 memory map for all tracks, built on first use under
+  `data/export/cache/` (long 2.2 GB, short 0.7 GB, ~10 s). Windows are
+  standardised when sampled. Measured with the 1,695 train tracks: 0.5 GB
+  private memory per process after loading (12 s), ~1.6–2.4 GB resident
+  including shared file pages; three training processes together 3 GB
+  "used". Batch assembly 13 ms.
+
+**Slow variants** (`--slow`): `long` = long_mu, long_logvar, long_pdrop,
+long_hidden (370 columns, 180k controller parameters); `short` = short_mu,
+short_logvar, short_pdrop (114); `none` = reactive body (slow pathway fed
+block means of the lagged fast features).
+
+**Accent term** (`--w-accent 1`, replaces the sync head, which is removed):
+maximise, per observed window, the correlation between the accent of limb
+speed and the accent of the flux column as the controller received it
+(1 frame late); accent = signal minus its centred 0.5 s mean, rectified.
+Effort weight raised to 0.05 (level pricing kept, α = 0.7).
+
+**Corpus evaluation** (`eval_body corpus`): all 154 test tracks (209 drops,
+19,877 windows, hop 2 s), candidates within the track; rollouts are batched
+16 tracks at a time. Evaluation and training must run with one torch
+thread: with the default four, concurrent processes slow each other
+~30-fold.
+
+**Forecast tension** (`rollout --tension forecast`, default for export
+tracks): P(drop within 8 s) = 1 − Π(1 − long_pdrop[:, w]) over the four
+windows up to 8 s, 0.4 s causal mean, row t held from frame 10(t+1),
+mapped to [0,1] by (p − 0.0093) / (0.5 − 0.0093), the 50th and 99.5th
+percentiles over 300 train tracks. It is used for every variant's rollout,
+the reactive one included (use `--tension stiffness` for a strictly
+reactive rendering). Stiffness is kept as `aux_stiffness`.
+
+**Pilot** (45 min each, three processes in parallel, 1.6–1.75 steps/s,
+4,200–4,400 steps ≈ 1.2 passes over the train audio). Losses: *now* is
+solved within ~500 steps (NCE ≈ 0.05); *next* falls steadily and is still
+falling at the end (train NCE 3.5 → 1.35, val 4.05 → 2.7–2.8); accent
+correlation is ≈ 0.95 from the first steps; saturated controls 3–4 %
+(short, none) and 6–8 % (long).
+
+Test split, *next* top-1 / top-5 / InfoNCE (chance: same-track 0.008 /
+0.042 / 4.82, matched 0.059 / 0.29 / 2.83):
+
+| variant | same-track, burn-in (as trained) | matched, burn-in | same-track, whole-track rollout | matched, rollout |
+|---|---|---|---|---|
+| long | 0.284 / 0.605 / 2.76 | 0.422 / 0.811 / 1.80 | 0.281 / 0.602 / 2.78 | 0.418 / 0.807 / 1.81 |
+| short | 0.296 / 0.610 / 2.78 | 0.419 / 0.805 / 1.86 | 0.142 / 0.346 / 5.29 | 0.288 / 0.682 / 2.84 |
+| none | 0.281 / 0.607 / 2.78 | 0.418 / 0.808 / 1.83 | 0.129 / 0.343 / 5.18 | 0.279 / 0.681 / 2.80 |
+
+- **No anticipation gap as trained**: with a 4 s burn-in the three bodies
+  are indistinguishable. *now* top-1 is 0.82–0.87 (same-track).
+- **The rollout gap is drift, not anticipation.** Rolled out over whole
+  tracks, the short and reactive bodies lose half their *next* accuracy and
+  most of their movement (limb speed 3.4 vs 5.8, 69–75 % of power below
+  0.2 Hz); the long body is unchanged. Training sequences are ≤ 9 s from
+  rest, so a slow pathway that has to integrate its input runs into states
+  it never saw; the long input (a ready-made summary) does not need to.
+  The same holds on the val split. Rollout-only comparisons would have
+  shown a spurious 2× advantage for the long body.
+- Shifting the long body's slow input half a track at test lowers *next*
+  top-1 from 0.28 to 0.22: it uses the slow input, but for information the
+  reactive body also gets from the window.
+
+Sync metrics, mean over test tracks (rollouts):
+
+| variant | lag (s) | xcorr peak | energy after/before drop | beat share (onsets 0.091) | corr with loudness |
+|---|---|---|---|---|---|
+| long | 0.02 | 0.81 | 1.48 | 0.075 | 0.20 |
+| short | 0.02 | 0.78 | 1.87 | 0.082 | 0.37 |
+| none | 0.02 | 0.78 | 1.91 | 0.068 | 0.39 |
+
+The accent term did what the sync head did not: the accent
+cross-correlation peak went from 0.14–0.25 to ~0.8 at a lag of one frame
+(the availability lag, nothing more), and the beat share is now close to
+that of the onsets themselves. Motion energy rises across drops in all
+variants.
+
+Drop-aligned curves (`out/e3/corpus/drop_aligned_pilot.png`): all three
+slow down through the breakdown and speed up at the drop; limb speed in
+the last second relative to −20…−8 s is 0.87 (long), 0.81 (short), 0.77
+(none). Nothing in the long body's motion changes earlier than in the
+others; stiffness is low (0.11–0.19) and flat in all three.
+
+Trajectories (`out/e3/corpus/traj/{long,none}/<name>.npz`): case track
+`blokone_the_storm` (CC BY-NC-ND; drops 54.6, 141.0, 271.9 s) and four test
+tracks: `777650` Andrey Avkhimovich – Phobos Moon (CC BY 3.0; 28.7, 199.5,
+257.7 s); `1045800` MilanWulf – Lunacy (CC BY-SA 2.0 DE; 64.0, 192.0,
+289.0 s); `436054` Rogi feat. DoMe – Aircraft Lander (Take Off Mix) (CC
+BY-SA 3.0; 49.7, 224.6 s); `1051510` DJ Karda – Friday (CC BY-SA 3.0; 65.2,
+141.5, 202.8 s).
+
+**Before the full run**: train on the condition that is rendered. The
+sequences should start from a state reached by a no-gradient rollout of
+random length (0–60 s) rather than always from rest; then compare variants
+on rollouts. Raise the effort weight to ~0.08 (long was at 6–8 %
+saturation, |q| up to 3.3). *next* was still improving, so 6–8 h per
+variant (≈ 35–45k steps, ~10 passes) is a reasonable length; warm-up
+rollouts will roughly halve the step rate.

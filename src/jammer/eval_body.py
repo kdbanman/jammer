@@ -331,6 +331,8 @@ def cmd_corpus(args):
         rolled = unroll_tracks(body, tracks)
         r = {"step": ck["step"], "tracks": len(tracks), "drops": sum(len(t["drops"]) for t in tracks)}
         r["retrieval"] = retrieval(body, heads, tracks, ck["args"], rolled=rolled)
+        # as trained (4 s from rest before each window): differs from the rollout if the body drifts
+        r["retrieval_burnin"] = retrieval(body, heads, tracks, ck["args"], mode="burnin")
         if ck["args"]["slow"] != "none":
             r["retrieval_shifted_slow"] = retrieval(body, heads, tracks, ck["args"], shuffle_slow=True)
         sync = []
@@ -344,7 +346,7 @@ def cmd_corpus(args):
         r["q_abs_max"], r["q_std_within_4s"] = float(np.abs(q).max()), spectrum(q)[1]
         r["spectrum"] = [float(x) for x in np.mean([spectrum(o["q"])[0] for o in rolled], 0)]
         curves[label], table[label] = drop_curves(rolled, tracks), r
-        _print_retrieval({label: r["retrieval"]})
+        _print_retrieval({label + " rollout": r["retrieval"], label + " burn-in": r["retrieval_burnin"]})
         print(label, json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r["sync"].items()}))
     table["drop_windows"] = plot_drop_curves(curves, os.path.join(args.out, f"drop_aligned_{args.tag}.png"))
     json.dump(table, open(os.path.join(args.out, f"eval_{args.tag}.json"), "w"), indent=1)
@@ -566,6 +568,7 @@ def main():
             p.add_argument("ckpt")
             p.add_argument("-o", "--out", default="out/e3/traj" if name == "rollout" else None)
     args = ap.parse_args()
+    torch.set_num_threads(1)  # tiny per-frame tensors: more threads are slower (and fight concurrent runs)
     {"retrieval": cmd_retrieval, "drops": cmd_drops, "rollout": cmd_rollout, "plot": cmd_plot, "spectrum": cmd_spectrum, "sync": cmd_sync, "corpus": cmd_corpus}[args.cmd](args)
 
 
