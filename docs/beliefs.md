@@ -89,3 +89,15 @@ is worth it.
   form-level anticipation is expected to live in E2. (4) Novelty is narrower
   than first assumed: beat-scale (~0.5 s) forecast-driven motion exists;
   structural-scale causal anticipation in visuals appears open.
+- 2026-12-11: after E1/E2 (`e1-e2-results.md`; 2,000-track corpus, 154 test
+  tracks). The frozen LM state adds R² +0.031 over causal acoustics, mostly
+  within 8 s; minutes of context add +0.013, growing with horizon. **Drop
+  anticipation shows no margin over the acoustic baseline**, fake builds are
+  not separated, and there is no repetition-aware behaviour. Belief 1 stands
+  as the goal but is not yet demonstrated; belief 5 gets sharper: the
+  suspected missing ingredient is *metrical* time (bars and phrases), not
+  wall-clock context length. An oracle bar-grid test is the next rung.
+- 2026-12-11: a blind critique of the first learned motion found intensity
+  tracking contrast rather than level, ~0.5 s lag, and no beat pulse. The E3
+  objective gains level-priced effort and a memoryless frame-aligned sync
+  term.
