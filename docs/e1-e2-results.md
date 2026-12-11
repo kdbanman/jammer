@@ -218,8 +218,16 @@ breakdown", which acoustics already give.
 ## Cost and reproduction
 
 Modal spend for everything (fetch, features, labels, all training including
-the discarded attempts, evaluation, export): see the parent's log; features
-were ≈ $3.3, the twelve final training runs ≈ $1.
+the discarded attempts, evaluation, export): **about $11** of the $15 cap.
+Features ≈ $3.3; the twelve final training runs ≈ $1; roughly $3.5 went into
+the first, overfitting training attempt and the sweeps.
+
+Exports for downstream work are on the volume under `export/` (per-track
+5 Hz npz with forecasts of L-long seed 0 and A-short seed 1, labels, index,
+checkpoints, tar shards with sha256 in `manifest.json`; layout in
+`export/README.md`, written by `cloud/export.py`). A token-guarded,
+scale-to-zero endpoint serves them with HTTP range support; its URL and
+token are not in the repo.
 
 ```sh
 pip install 'modal[api-proxy-support]'

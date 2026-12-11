@@ -3,6 +3,7 @@
     modal run cloud/export.py                      # picks the best long run by val loss
     modal deploy cloud/export.py                   # file endpoint, guarded by the token in export_token.txt
                                                    # on the volume (written by the export, outside export/)
+    modal run cloud/export.py::test --url <url>    # checks auth, ranges and checksums from inside Modal
 
 Layout of export/: README.md, index.json, manifest.json, models/, tracks/<name>.npz,
 audio/<name>.mp3 (test + case splits only), shards/*.tar (<= 500 MB each)."""
@@ -174,8 +175,9 @@ def files():
         tok = request.query_params.get("token") or request.headers.get("x-token") or ""
         if not hmac.compare_digest(tok, token):
             raise HTTPException(403)
-        full = os.path.realpath(os.path.join(X, path or "manifest.json"))
-        if not full.startswith(X + "/") or not os.path.isfile(full):
+        root = os.path.realpath(X)  # the volume mount may be a symlink
+        full = os.path.realpath(os.path.join(root, path or "manifest.json"))
+        if not full.startswith(root + "/") or not os.path.isfile(full):
             raise HTTPException(404)
         return FileResponse(full)
 
@@ -189,3 +191,32 @@ def main(long_model: str = ""):
     json.dump(m, open("out/e1e2/manifest.json", "w"), indent=1)
     open("out/e1e2/token.txt", "w").write(token)  # out/ is git-ignored
     print(json.dumps(m, indent=1)[:3000])
+
+
+@app.function(image=web_image.pip_install("requests"), volumes={"/data": vol}, timeout=900)
+def selftest(url):
+    """Exercise the deployed endpoint from inside Modal."""
+    import hashlib
+
+    import requests
+
+    tok = open(TOKEN_FILE).read().strip()
+    man = json.load(open(f"{X}/manifest.json"))
+    small = min((f for f in man["files"] if f["path"].startswith("shards/")), key=lambda f: f["bytes"])
+    out = {"no_token": requests.get(f"{url}/manifest.json").status_code,
+           "bad_token": requests.get(f"{url}/manifest.json", params={"token": "x"}).status_code,
+           "manifest_via_header": requests.get(f"{url}/manifest.json", headers={"x-token": tok}).json().get("tracks"),
+           "outside_export": requests.get(f"{url}/%2e%2e/export_token.txt", params={"token": tok}).status_code}
+    r = requests.get(f"{url}/{small['path']}", params={"token": tok}, headers={"Range": "bytes=1000000-1999999"})
+    full = requests.get(f"{url}/{small['path']}", params={"token": tok}).content
+    out["range_status"], out["range_header"] = r.status_code, r.headers.get("content-range")
+    out["range_matches"] = r.content == full[1000000:2000000]
+    out["sha256_matches"] = hashlib.sha256(full).hexdigest() == small["sha256"]
+    r = requests.get(f"{url}/shards/tracks-000.tar", params={"token": tok}, headers={"Range": "bytes=0-1048575"})
+    out["big_range"] = (r.status_code, len(r.content), r.headers.get("content-range"))
+    return out
+
+
+@app.local_entrypoint()
+def test(url: str):
+    print(selftest.remote(url))
