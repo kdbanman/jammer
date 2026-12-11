@@ -1,30 +1,25 @@
 # E0 results — do the signals exist?
 
-**Verdict: pass on "structured, not noise"; on anticipation, no.** Surprise
-and entropy from the frozen LM are clearly structured at beat, phrase and
-section timescales, but around drops they behave as *change detectors with a
-~4 s decay*, not as predictors. What rises before a drop is mostly explained
-by the audible build itself.
+**Verdict: pass on "structured, not noise"; no anticipation.** Surprise and
+entropy are structured at beat, phrase and section timescales, but around
+drops they are *change detectors with a ~4 s decay*, not predictors. What
+rises before a drop is mostly explained by the audible build.
 
 ## What was run
 
-- Model: `facebook/musicgen-small` (300 M decoder, EnCodec 32 kHz, 50 Hz × 4
-  codebooks), frozen, null text conditioning, CPU only (4 threads).
-- `python -m jammer.extract`: teacher forcing over real tokens with the delay
-  pattern, 1500-frame windows, hop 500 (every frame after 30 s has ≥ 20 s of
-  context). Saves `nll[T,4]`, `entropy[T,4]`, hidden states of layers 12 and
-  24 (float16), tokens, and causal acoustic features (64-band log-mel, RMS,
-  <150 Hz energy, spectral flux).
-- Six CC tracks (`docs/e0-tracks.md`), 37 min in total; `jammer.plot_signals`
-  per track, `jammer.drop_aligned` across tracks. Drops are found
-  *non-causally* (≥ 10 dB jump in 4 s-mean low-band level up to the track's
-  typical level) and used only for analysis: 18 drops.
+`facebook/musicgen-small` (EnCodec 32 kHz, 50 Hz × 4 codebooks), frozen, null
+text conditioning, 4 CPU threads. `jammer.extract` teacher-forces real tokens
+through the delay pattern in 1500-frame windows, hop 500 (≥ 20 s context after
+the first 30 s) and saves `nll[T,4]`, `entropy[T,4]`, hidden layers 12 and 24,
+and causal acoustic features. Six CC tracks (`docs/e0-tracks.md`, 37 min);
+`jammer.plot_signals` per track, `jammer.drop_aligned` across tracks. Drops are
+found *non-causally* (≥ 10 dB jump of the 4 s-mean low-band level, up to the
+track's typical level) and used for analysis only: 18 drops.
 
-Causality, exactly: `hidden[t]` has seen frames < t. `nll[t,k]` scores frame t
-given frames < t plus, through the delay pattern, coarser codebooks up to frame
-t+k−1 (so ≤ 2 frames = 40 ms for codebooks 3–4). EnCodec's encoder is not
-causal: tokens of frame t depend on 3.73 frames (75 ms) of future audio. Total
-latency ≤ 120 ms, fixed; nothing else looks ahead.
+Causality: `hidden[t]` has seen frames < t. `nll[t,k]` scores frame t given
+frames < t plus, via the delay pattern, coarser codebooks up to frame t+k−1
+(≤ 40 ms). EnCodec's encoder sees 3.73 frames (75 ms) of future audio. Total
+fixed latency ≤ 120 ms; nothing else looks ahead.
 
 | track | audio | encode | LM | total | drops found (s) |
 |---|---|---|---|---|---|
@@ -48,10 +43,8 @@ About 0.42× real time end to end (3.3 s per 30 s LM window).
   **12.95**, same tokens shuffled in time **25.39**, codebooks 2–4 misaligned
   by one frame 18.29.
 - White noise scores 12.60 (σ=0.1; 18.2 at σ=0.5, 3.2 at σ=0.01), i.e. *not*
-  above music. This is not a bug: noise is a stationary texture that EnCodec
-  maps to 5–9 distinct codebook-1 tokens, so codebook 1 is trivially
-  predictable (0.5 nats) while 2–4 are near-random. Surprise measures
-  predictability under the model, not "musicalness".
+  above music: EnCodec maps it to 5–9 distinct codebook-1 tokens, so codebook
+  1 is trivially predictable (0.5 nats) while 2–4 are near-random. Not a bug.
 
 ## Observations
 
@@ -60,40 +53,33 @@ About 0.42× real time end to end (3.3 s per 30 s LM window).
 ![voyage to pluto](img/e0_prism_voyage_to_pluto.png)
 
 1. **Structured, not noise.** Raw surprise is beat-locked (autocorrelation
-   0.25–0.49 at one beat or half-bar lag; spectral flux has 0.7–0.9). At 0.5 s
-   smoothing about half the variance remains, at 4 s a third: slow excursions
-   of ±5 nats line up with section boundaries, fills and breakdowns in every
-   track. Codebook 1 carries the cleanest section structure (1 nat inside a
-   steady groove, 3–4 at changes); codebooks 3–4 sit near 4 nats throughout.
-2. **Entropy ≈ surprise.** Correlation 0.62–0.79 raw, 0.94–0.98 at 0.5 s.
-   Once smoothed, entropy adds nearly nothing over surprise.
-3. **The model reacts to change and then adapts.** Every abrupt change — drop,
-   breakdown onset, fill — produces a jump that decays over ~4–8 s as the new
-   material enters the context. A breakdown onset is as surprising as a drop
-   (The Storm, 109 s vs 141 s).
-4. **Before drops** (z-scored per track, 0.5 s causal mean, mean ± sem over 18
-   drops): surprise is +0.34 ± 0.25 at −8…−4 s, +0.50 ± 0.26 at −4…−1 s,
-   +0.92 ± 0.29 in the last second, +0.85 ± 0.27 in the first second after,
-   then −0.10 ± 0.14 by +5…+10 s. Entropy is the same within 0.05. But the
-   acoustics move over the same seconds: low band −0.74 → −1.09 and spectral
-   centroid +0.40 → +0.88 in the last second (bass cut, riser). The LM signals
-   do not lead the acoustic features; they mirror the build.
+   0.25–0.49 at one beat or half-bar lag; flux has 0.7–0.9). About half the
+   variance survives 0.5 s smoothing and a third survives 4 s: ±5 nat
+   excursions line up with section boundaries, fills and breakdowns. Codebook
+   1 is cleanest (1 nat in a steady groove, 3–4 at changes).
+2. **Entropy ≈ surprise**: r = 0.62–0.79 raw, 0.94–0.98 at 0.5 s.
+3. **React, then adapt.** Every abrupt change (drop, breakdown onset, fill)
+   gives a jump that decays over ~4–8 s as the new material enters the
+   context. A breakdown onset is as surprising as a drop (The Storm, 109 s).
+4. **Before drops** (z per track, 0.5 s causal mean, mean ± sem, 18 drops):
+   surprise is +0.34 ± 0.25 at −8…−4 s, +0.50 ± 0.26 at −4…−1 s, +0.92 ± 0.29
+   in the last second, +0.85 ± 0.27 in the first second after, −0.10 ± 0.14
+   by +5…+10 s; entropy within 0.05 of that. But over the same seconds low
+   band goes −0.74 → −1.09 and centroid +0.40 → +0.88 (bass cut, riser). The
+   LM signals do not lead the acoustic features; they mirror the build.
 5. **Residuals** (per-track OLS on RMS dB, flux, low band, centroid at the
-   same instant; R² 0.13–0.76 for surprise, so loudness/timbre explain a lot
-   in some tracks — surprise~RMS r from −0.01 to +0.62): the pre-drop rise
-   shrinks to +0.29 ± 0.20 (−4…−1 s) and +0.46 ± 0.20 (last second), about
-   two sem and not distinguishable from an imperfectly regressed-out build.
-   The clear residual feature is *at* the drop: +0.70 ± 0.22 in 0…1 s,
-   decaying to zero by ~4 s. That is reactive. The residual bump at −10 s is
+   same instant; R² 0.13–0.76; surprise~RMS r = −0.01…+0.62, surprise~flux
+   −0.37…+0.14): the pre-drop rise shrinks to +0.29 ± 0.20 (−4…−1 s) and
+   +0.46 ± 0.20 (last second), about two sem. The clear residual is *at* the
+   drop: +0.70 ± 0.22 in 0…1 s, gone by ~4 s. Reactive. The bump at −10 s is
    the breakdown/fill onset in several tracks, also reactive.
 6. **Codebook 1 vs 2–4**: same shape. Codebook 1 is higher through the whole
-   pre-drop stretch (+0.5–0.6 from −20 s, vs +0.2–0.4), because breakdowns
-   are less predictable than grooves; its residual is no earlier than the rest.
+   pre-drop stretch (+0.5–0.6 vs +0.2–0.4 from −20 s: breakdowns are less
+   predictable than grooves); its residual is no earlier than the rest.
 
 ## Caveats
 
-18 drops from 6 tracks of two labels; drops within a track are not
-independent, so the sem is optimistic. The drop detector misses soft entries
-and fires on post-fill re-entries. The regression is linear and
-instantaneous. None of this tests the hidden states — that is E1; E0 only
-says that scalar surprise/entropy alone will not give anticipation.
+18 drops from 6 tracks of two labels, not independent within a track, so the
+sem is optimistic. The detector misses soft entries and fires on post-fill
+re-entries. The regression is linear and instantaneous. Hidden states are
+untested (E1); E0 only says scalar surprise/entropy alone do not anticipate.
