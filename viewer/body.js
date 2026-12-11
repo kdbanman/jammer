@@ -5,8 +5,10 @@
 // any frame can be rendered in isolation.
 //
 // Coordinates 0-12 are shape DOFs, 13 breath/scale, 14 glow, 15 hue.
-// aux "tension" in [0,1], if present, contracts the body, shortens its
-// trails and warms its colour.
+// aux "tension" in [0,1], if present, is smoothed and remapped perceptually
+// (a forecast of 0.15 should already show, 0.4 be unmistakable), then gathers
+// the body, shortens its trails and warms its colour. When it collapses, the
+// fall itself triggers a release. Drop annotations are never used here.
 (function () {
   'use strict';
   const PI = Math.PI, TAU = 2 * PI;
@@ -15,6 +17,10 @@
   const smooth = (u) => { u = clamp(u, 0, 1); return u * u * (3 - 2 * u); };
   // Soft limit so out-of-range coordinates bend the pose instead of breaking it.
   const soft = (x, lim) => lim * Math.tanh(x / lim);
+  // The same, onto an asymmetric range [lo, hi].
+  const softRange = (x, lo, hi) => { const m = (lo + hi) / 2, h = (hi - lo) / 2; return m + h * Math.tanh((x - m) / h); };
+  // Perceptual tension: quiet below ~0.05, ~0.4 at 0.15, ~0.87 at 0.4.
+  const tensionCurve = (x) => 1 - Math.exp(-Math.pow(Math.max(0, x - 0.04) / 0.2, 1.2));
 
   // ------------------------------------------------------------------ data
   class Trajectory {
@@ -30,20 +36,62 @@
         this.aux[a] = new Float32Array(buffer, 4 * (this.T * this.D + i * this.T), this.T);
       });
       this.duration = (this.T - 1) / this.fps;
-      this.drops = header.drops || [];
+      this.drops = header.drops || []; // scrub-bar marks only
+      this.lag = header.audio_lag_s || 0;
+      this._slow = {};
+      this._prepare();
+    }
+    // Causal one-pole low-pass of a per-frame series.
+    _lowpass(get, tau) {
+      const y = new Float32Array(this.T), a = 1 - Math.exp(-1 / (tau * this.fps));
+      let acc = get(0);
+      for (let f = 0; f < this.T; f++) { acc += a * (get(f) - acc); y[f] = acc; }
+      return y;
+    }
+    _prepare() {
+      const T = this.T, D = this.D, q = this.q, fps = this.fps, raw = this.aux.tension;
+      // tension: light smoothing, then the perceptual curve
+      const sm = raw ? this._lowpass((f) => clamp(raw[f], 0, 1), 0.3) : new Float32Array(T);
+      const ten = this.ten = new Float32Array(T);
+      for (let f = 0; f < T; f++) ten[f] = tensionCurve(sm[f]);
+      // release: how far tension has fallen from its recent high, and how
+      // long ago it left that high. Purely a function of the tension track.
+      const rel = this.rel = new Float32Array(T), age = this.relAge = new Float32Array(T);
+      const W = Math.round(2.4 * fps);
+      for (let f = 0; f < T; f++) {
+        let peak = 0, top = 0;
+        for (let k = 0; k <= W && k <= f; k++) {
+          const v = ten[f - k];
+          if (v > top) top = v;
+          const w = v * (1 - smooth((k / fps - 1.4) / 1.0));
+          if (w > peak) peak = w;
+        }
+        rel[f] = smooth((peak - ten[f] - 0.10) / 0.45);
+        let k = 0;
+        while (k < W && k < f && ten[f - k] < 0.7 * top) k++;
+        age[f] = k / fps;
+      }
+      // expressive scalars, de-flickered
+      const col = (i) => (f) => (i < D ? q[f * D + i] : 0);
+      this.breath = this._lowpass(col(13), 0.25);
+      this.glow = this._lowpass(col(14), 0.10);
+      this.hue = this._lowpass(col(15), 1.2);
+    }
+    // Slowly varying copy of coordinate i (cached per time constant).
+    slow(i, tau) {
+      const key = i + ':' + tau;
+      return this._slow[key] || (this._slow[key] = this._lowpass((f) => this.q[f * this.D + i], tau));
+    }
+    sample(arr, t) {
+      const f = clamp(t * this.fps, 0, this.T - 1);
+      const a = Math.floor(f), b = Math.min(a + 1, this.T - 1), u = f - a;
+      return arr[a] * (1 - u) + arr[b] * u;
     }
     // Coordinate i at time t (seconds), linearly interpolated, clamped at the ends.
     at(i, t) {
       const f = clamp(t * this.fps, 0, this.T - 1);
       const a = Math.floor(f), b = Math.min(a + 1, this.T - 1), u = f - a;
       return this.q[a * this.D + i] * (1 - u) + this.q[b * this.D + i] * u;
-    }
-    auxAt(name, t) {
-      const x = this.aux[name];
-      if (!x) return 0;
-      const f = clamp(t * this.fps, 0, this.T - 1);
-      const a = Math.floor(f), b = Math.min(a + 1, this.T - 1), u = f - a;
-      return x[a] * (1 - u) + x[b] * u;
     }
   }
 
@@ -60,30 +108,23 @@
     `rgba(${Math.round(clamp(c[0], 0, 1) * 255)},${Math.round(clamp(c[1], 0, 1) * 255)},${Math.round(clamp(c[2], 0, 1) * 255)},${a === undefined ? 1 : clamp(a, 0, 1).toFixed(4)})`;
 
   // State shared by all morphologies at time t.
+  const EMBER = hsl(24, 0.95, 0.56), HOT = [1.0, 0.93, 0.82], AMBER = hsl(30, 0.95, 0.64), COAL = hsl(8, 0.85, 0.34);
   function common(traj, t) {
-    const ten = clamp(traj.auxAt('tension', t), 0, 1);
-    // Release: how far tension has fallen in the last ~1.5 s, fading out.
-    let rel = 0, relAge = 0;
-    for (let k = 1; k <= 30; k++) {
-      const d = k * 0.05;
-      const r = (clamp(traj.auxAt('tension', t - d), 0, 1) - ten) * Math.exp(-d / 0.55);
-      if (t - d >= 0 && r > rel) { rel = r; relAge = d; }
-    }
-    const breath = soft(traj.at(13, t), 1.5);
-    const glow = clamp(0.5 + 0.5 * soft(traj.at(14, t), 1.3), 0, 1.15);
-    const hueQ = soft(traj.at(15, t), 1.2);
-    const hue = 204 + 40 * hueQ; // teal .. indigo
-    const warm = Math.pow(ten, 1.4);
-    const ember = hsl(24, 0.95, 0.56), hot = [1.0, 0.93, 0.82];
+    const ten = traj.sample(traj.ten, t);
+    const rel = traj.sample(traj.rel, t), relAge = traj.sample(traj.relAge, t);
+    const breath = soft(traj.sample(traj.breath, t), 1.5);
+    const glow = clamp(0.5 + 0.5 * soft(traj.sample(traj.glow, t), 1.3), 0, 1.15);
+    const hue = 204 + 40 * soft(traj.sample(traj.hue, t), 1.2); // teal .. indigo
+    const warm = ten;
     const C = {
-      core: mix(mix(hsl(hue, 0.30, 0.90), hot, warm), [1, 1, 1], 0.5 * rel),
-      mid: mix(hsl(hue, 0.62, 0.66), hsl(30, 0.95, 0.64), warm),
-      trail: mix(hsl(hue + 14, 0.78, 0.56), ember, warm),
-      deep: mix(hsl(hue + 26, 0.70, 0.34), hsl(8, 0.85, 0.34), warm),
+      core: mix(mix(hsl(hue, 0.30, 0.90), HOT, warm), [1, 1, 1], 0.5 * rel),
+      mid: mix(hsl(hue, 0.62, 0.66), AMBER, warm),
+      trail: mix(hsl(hue + 14, 0.78, 0.56), EMBER, warm),
+      deep: mix(hsl(hue + 26, 0.70, 0.34), COAL, warm),
     };
     return {
       t, ten, rel, relAge, breath, glow, hue, warm, C,
-      scale: (1 + 0.07 * breath) * (1 - 0.20 * ten) * (1 + 0.10 * rel),
+      scale: (1 + 0.04 * breath) * (1 - 0.22 * ten) * (1 + 0.05 * rel),
       trailGap: 0.034 * (1 - 0.72 * ten) * (1 + 0.5 * rel),
     };
   }
@@ -118,27 +159,29 @@
     for (let i = n - 1; i >= 0; i--) g.lineTo(R[i][0], R[i][1]);
     g.closePath();
   }
-  function linePath(g, pts, closed) {
+  function linePath(g, pts, closed, stride) {
+    const n = pts.length, st = stride || 1;
     g.beginPath();
     g.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]);
+    for (let i = st; i < n - 1; i += st) g.lineTo(pts[i][0], pts[i][1]);
+    if (!closed) g.lineTo(pts[n - 1][0], pts[n - 1][1]);
     if (closed) g.closePath();
   }
 
   // ------------------------------------------------------- shared drawing
   // A pose is {ribbons:[{pts, wf, tone}], fills:[{pts, tone, a}], blobs:[{x,y,rx,ry,rot}],
   // tips:[[x,y]...]}. Trails are the same pose evaluated at earlier times.
-  const GHOSTS = 14;
+  const GHOSTS = 14; // default trail samples; a morphology may ask for fewer
 
-  function drawGhosts(g, S, poses, px) {
+  function drawGhosts(g, S, poses, px, gain) {
     g.lineCap = 'round'; g.lineJoin = 'round';
     for (let k = poses.length - 1; k >= 1; k--) {
       const u = 1 - k / poses.length;
-      const a = 0.50 * u * u * (0.55 + 0.45 * S.glow);
+      const a = 0.50 * gain * u * u * (0.55 + 0.45 * S.glow);
       g.strokeStyle = css(mix(S.C.deep, S.C.trail, u), a);
       g.lineWidth = px * 1.5;
-      for (const r of poses[k].ribbons) { if (r.ghost === false) continue; linePath(g, r.pts); g.stroke(); }
-      for (const f of poses[k].fills || []) { if (f.ghost) { linePath(g, f.pts, true); g.stroke(); } }
+      for (const r of poses[k].ribbons) { if (r.ghost === false) continue; linePath(g, r.pts, false, 2); g.stroke(); }
+      for (const f of poses[k].fills || []) { if (f.ghost) { linePath(g, f.pts, true, 3); g.stroke(); } }
     }
     // Light-painted streaks through the extremities.
     const nt = poses[0].tips.length;
@@ -181,21 +224,62 @@
   // -------------------------------------------------- morphology: figure
   // A bilateral dancer drawn as brush strokes. Symmetric modes are stronger
   // than antisymmetric ones; limbs lag toward their tips (follow-through).
+  //
+  // The feet are planted: they follow slow copies of their coordinates, so
+  // they step deliberately while the pelvis sways and drops over them and
+  // the legs are solved between hip and foot. Sized so that a fully raised
+  // arm on straight legs still fits the frame.
+  const FLOOR = 0.53, LEG = 0.37;
   const figure = {
     label: 'figure',
     centre: [0, 0.0],
-    size: 1.0,
+    size: 0.87,
     pose(traj, t, S) {
       const Q = (i, d) => soft(traj.at(i, t - (d || 0)), 1.5);
-      const LAG = 0.16;
+      const slow = (i, tau) => soft(traj.sample(traj.slow(i, tau), t), 1.5);
+      const LAG = 0.16, ten = S.ten;
+      const ground = -FLOOR / S.scale;
       const tw = Math.cos(0.95 * Q(12)); // twist about the vertical axis
-      const lean = 0.52 * Q(1), curl = 0.55 * Q(2);
-      const spine = chain(0.13 * Q(0), 0, 0.235, 12, (u) =>
-        0.35 * lean + 0.52 * Q(1, u * LAG) * u + 0.55 * Q(2, u * LAG) * u * u * 1.2);
+      const ribbons = [], tips = [], feet = [];
+
+      // stance and pelvis
+      const c = 0.11 * slow(8, 0.6);
+      const w = 0.105 + 0.045 * slow(7, 0.6) + 0.03 * ten; // braces wider under tension
+      const px = c + 0.13 * Q(0);
+      const crouch = clamp(0.20 + 0.40 * Q(9) + 0.5 * ten, 0, 1.2);
+      let py = ground + LEG * (0.985 - 0.15 * crouch);
+      const step = Q(10) - slow(10, 2.0); // which foot comes off the floor
+      const legs = [];
+      for (const s of [-1, 1]) {
+        const lift = 0.11 * Math.max(0, Math.tanh(2.2 * s * step - 0.35));
+        const fx = c + s * w * (1 - 2.5 * lift), fy = ground + lift;
+        const hx = px + s * 0.024 * (0.4 + 0.6 * Math.abs(tw));
+        py = Math.min(py, fy + Math.sqrt(Math.max(0.0004, 0.97 * LEG * LEG - (fx - hx) * (fx - hx))));
+        legs.push({ s, fx, fy, hx, lift });
+      }
+      for (const l of legs) {
+        // two-bone reach, drawn as one bow with the knee as its control point
+        const dx = l.fx - l.hx, dy = l.fy - py, d = Math.hypot(dx, dy) || 1e-6;
+        const h = Math.sqrt(Math.max(0, LEG * LEG / 4 - d * d / 4));
+        let nx = -dy / d, ny = dx / d;
+        if (nx * l.s < 0) { nx = -nx; ny = -ny; }
+        const kx = (l.hx + l.fx) / 2 + nx * h * 1.3, ky = (py + l.fy) / 2 + ny * h * 1.3;
+        const pts = [];
+        for (let i = 0; i <= 18; i++) {
+          const u = i / 18, a = (1 - u) * (1 - u), b = 2 * u * (1 - u), e = u * u;
+          pts.push([a * l.hx + b * kx + e * l.fx, a * (py + 0.014) + b * ky + e * l.fy]); // starts inside the torso
+        }
+        ribbons.push({ pts, wf: (u) => 0.0185 * Math.pow(1 - u, 0.7) * (0.6 + 0.4 * smooth(u * 4)) + 0.0016 });
+        feet.push([l.fx, l.fy]);
+      }
+
+      // spine: leans against the hip's sway, curls toward the top
+      const lean = (d) => soft(0.5 * Q(1, d), 0.5) - 1.2 * (px - c);
+      const curl = (d) => soft(0.5 * Q(2, d), 0.5) + 0.25 * ten;
+      const spine = chain(px, py - 0.01, 0.235, 12, (u) => 0.4 * lean(0) + 0.6 * lean(u * LAG) * u + curl(u * LAG) * u * u * 1.2);
       const top = spine[12], sh = spine[10];
-      const sa = 0.35 * lean + 0.52 * Q(1, LAG) + curl; // spine tip heading
+      const sa = 0.4 * lean(0) + 0.6 * lean(LAG) + curl(LAG); // spine tip heading
       const ax = Math.cos(sa), ay = -Math.sin(sa); // across-shoulder direction
-      const ribbons = [], tips = [];
       // torso: a leaf, widest at the shoulders, turning edge-on with twist
       const girth = 0.45 + 0.55 * Math.abs(tw);
       ribbons.push({ pts: spine, wf: (u) => (0.004 + 0.012 * smooth(u * 5) + 0.019 * Math.pow(Math.sin(PI * clamp(0.10 + 0.72 * u, 0, 1)), 1.6) * smooth(u * 2.2 + 0.25)) * girth * (1 - 0.72 * smooth((u - 0.80) / 0.2)) + 0.002 });
@@ -203,10 +287,13 @@
       const ha = sa + 0.55 * Q(11, 0.06);
       const hx = top[0] + 0.030 * Math.sin(ha), hy = top[1] + 0.030 * Math.cos(ha);
       const blobs = [{ x: hx, y: hy, rx: 0.021, ry: 0.029, rot: -ha }];
-      // arms: long, whip-like; raise and curl travel outward with a delay
+      // arms: long, whip-like; raise and curl travel outward with a delay.
+      // Raise runs from close to the body up to vertical and no further;
+      // total curl stays under a full turn so an arm never knots.
+      const gather = 1 - 0.4 * ten;
       for (const s of [-1, 1]) {
-        const raise = (d) => 1.0 * Q(3, d) + s * 0.6 * Q(4, d);
-        const bend = (d) => 1.0 * Q(5, d) + s * 0.65 * Q(6, d);
+        const raise = (d) => softRange(Q(3, d) + s * 0.6 * Q(4, d), -0.55, 1.45) * gather;
+        const bend = (d) => soft(Q(5, d) + s * 0.65 * Q(6, d), 1.1);
         const sx = sh[0] + s * 0.020 * tw * ax, sy = sh[1] + s * 0.020 * tw * ay;
         const arm = chain(sx, sy, 0.40, 20, (u) => {
           const d = u * LAG * 2.0;
@@ -215,44 +302,20 @@
         ribbons.push({ pts: arm, wf: (u) => 0.0150 * Math.pow(1 - u, 0.9) * (0.55 + 0.45 * smooth(u * 5)) + 0.0010 });
         tips.push(arm[20]);
       }
-      // legs: plie bows the knee out and the shin back in, so the body drops
-      const feet = [];
-      for (const s of [-1, 1]) {
-        const splay = (d) => 0.14 + 0.26 * Q(7, d);
-        const swing = (d) => 0.58 * Q(8, d);
-        const bend = (d) => clamp(0.34 + 0.62 * Q(9, d) + s * 0.62 * Q(10, d), -0.25, 1.4);
-        const px = spine[0][0] + s * 0.016 * tw, py = spine[0][1] + 0.01;
-        const leg = chain(px, py, 0.37, 20, (u) => {
-          const d = u * LAG;
-          const th = PI - s * (splay(d) + 0.70 * bend(d)) + swing(d);
-          return th + s * 1.45 * bend(d) * smooth((u - 0.22) / 0.5);
-        });
-        ribbons.push({ pts: leg, wf: (u) => 0.0185 * Math.pow(1 - u, 0.7) * (0.6 + 0.4 * smooth(u * 4)) + 0.0016 });
-        feet.push(leg[20]);
-      }
-      // stand on the lower foot (soft minimum) so weight shifts read
-      const k = 40, m = Math.min(feet[0][1], feet[1][1]);
-      const lo = m - Math.log(Math.exp(-k * (feet[0][1] - m)) + Math.exp(-k * (feet[1][1] - m))) / k;
-      const dy = -0.37 / S.scale - lo;
-      for (const r of ribbons) shift(r.pts, 0, dy);
-      blobs[0].y += dy;
-      tips.push([hx, hy + dy, 0.6]);
-      return { ribbons, blobs, tips, feet };
+      tips.push([hx, hy, 0.6]);
+      return { ribbons, blobs, tips, feet, ground };
     },
     backdrop(g, S, pose, px) {
-      // the floor: a hairline and a pool of light under the standing foot
-      const y = -0.37 / S.scale - 0.004;
-      const gr = g.createLinearGradient(-0.7, 0, 0.7, 0);
-      gr.addColorStop(0, css(S.C.mid, 0)); gr.addColorStop(0.5, css(S.C.mid, 0.30)); gr.addColorStop(1, css(S.C.mid, 0));
-      g.strokeStyle = gr; g.lineWidth = px;
-      g.beginPath(); g.moveTo(-0.7, y); g.lineTo(0.7, y); g.stroke();
+      // the floor: a hairline and a pool of light under each planted foot
+      const y = pose.ground - 0.004;
+      g.strokeStyle = css(S.C.mid, 0.16); g.lineWidth = px;
+      g.beginPath(); g.moveTo(-0.6, y); g.lineTo(0.6, y); g.stroke();
+      g.fillStyle = css(S.C.trail, 0.10);
       for (const f of pose.feet) {
-        const h = clamp(1 - (f[1] - y) / 0.03, 0, 1);
-        const rg = g.createRadialGradient(f[0], y, 0, f[0], y, 0.12);
-        rg.addColorStop(0, css(S.C.trail, 0.30 * h)); rg.addColorStop(1, css(S.C.trail, 0));
-        g.fillStyle = rg;
-        g.save(); g.translate(0, y); g.scale(1, 0.12); g.translate(0, -y);
-        g.beginPath(); g.arc(f[0], y, 0.12, 0, TAU); g.fill(); g.restore();
+        const h = clamp(1 - (f[1] - pose.ground) / 0.04, 0, 1);
+        for (const r of [0.10, 0.06, 0.03]) {
+          g.beginPath(); g.ellipse(f[0], y, r * h + 1e-4, r * 0.10 * h + 1e-5, 0, 0, TAU); g.fill();
+        }
       }
     },
   };
@@ -262,14 +325,15 @@
   // a delay, so every push of a coordinate becomes a wave.
   const medusa = {
     label: 'medusa',
-    centre: [0, -0.02],
-    size: 1.1,
+    centre: [0, -0.07],
+    size: 1.0,
+    ghosts: 8,
     pose(traj, t, S) {
       const Q = (i, d) => soft(traj.at(i, t - (d || 0)), 1.5);
       const ten = S.ten;
       const cx = 0.11 * Q(0, 0.05), cy = 0.19 + 0.035 * Q(13, 0.1) - 0.04 * Q(2, 0.12);
       const tilt = 0.30 * Q(1);
-      const open = Q(2);
+      const open = soft(Q(2), 0.9);
       const a = 0.17 * (1 + 0.30 * open) * (1 - 0.28 * ten);
       const b = 0.135 * (1 - 0.22 * open) * (1 + 0.22 * ten);
       const ct = Math.cos(tilt), st = Math.sin(tilt);
@@ -393,34 +457,36 @@
   const MORPHS = { figure, medusa, curve };
 
   // ------------------------------------------------------------ renderer
+  // Per frame, at full resolution: the body layer is drawn once and blitted
+  // twice. Everything soft (ambient light, bloom, vignette) is composed on a
+  // quarter-resolution canvas and upscaled, which is where the blur is cheap.
+  const DIV = 4;
   class Renderer {
     constructor(canvas) {
       this.canvas = canvas;
-      this.ctx = canvas.getContext('2d');
+      this.ctx = canvas.getContext('2d', { alpha: false });
       this.layer = document.createElement('canvas');
       this.lctx = this.layer.getContext('2d');
-      this.small = [];
-    }
-    // The body layer, downsampled by `div` and blurred by `radius` (full-res px).
-    blurred(slot, div, radius) {
-      const W = Math.ceil(this.layer.width / div), H = Math.ceil(this.layer.height / div);
-      const c = this.small[slot] || (this.small[slot] = document.createElement('canvas'));
-      if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
-      const x = c.getContext('2d');
-      x.filter = 'none';
-      x.clearRect(0, 0, W, H);
-      x.imageSmoothingQuality = 'high';
-      x.filter = `blur(${(radius / div).toFixed(2)}px)`;
-      x.drawImage(this.layer, 0, 0, W, H);
-      return c;
+      this.small = document.createElement('canvas'); // body, downsampled
+      this.sctx = this.small.getContext('2d');
+      this.soft = document.createElement('canvas'); // background + bloom + vignette
+      this.fctx = this.soft.getContext('2d', { alpha: false });
+      this.insetBottom = 0; // canvas pixels at the bottom kept clear of the body (for controls)
     }
     render(traj, t, morphName) {
       const cv = this.canvas, W = cv.width, H = cv.height, g = this.ctx;
-      if (this.layer.width !== W || this.layer.height !== H) { this.layer.width = W; this.layer.height = H; }
+      const w = Math.ceil(W / DIV), h = Math.ceil(H / DIV);
+      if (this.layer.width !== W || this.layer.height !== H) {
+        this.layer.width = W; this.layer.height = H;
+        this.small.width = this.soft.width = w; this.small.height = this.soft.height = h;
+      }
       const morph = MORPHS[morphName] || figure;
       const S = common(traj, t);
-      const U = H * S.scale * (morph.size || 1), px = 1 / U * (H / 720);
-      const ox = W / 2 + morph.centre[0] * H, oy = H / 2 - morph.centre[1] * H;
+      // B: the side of the square the body is laid out in (fits portrait too)
+      const Hb = H - this.insetBottom;
+      const B = Math.min(Hb, W / 1.15);
+      const U = B * S.scale * (morph.size || 1), px = (B / 720) / U;
+      const ox = W / 2 + morph.centre[0] * B, oy = Hb / 2 - morph.centre[1] * B;
 
       // 1. the body and its trails, on a transparent layer
       const L = this.lctx;
@@ -434,58 +500,71 @@
         morph.draw(L, traj, t, S, px);
       } else {
         const poses = [];
-        for (let k = 0; k <= GHOSTS; k++) poses.push(morph.pose(traj, t - k * S.trailGap, S));
+        // fewer samples cover the same span of time with wider gaps
+        const n = morph.ghosts || GHOSTS, gap = S.trailGap * GHOSTS / n;
+        for (let k = 0; k <= n; k++) poses.push(morph.pose(traj, t - k * gap, S));
         if (morph.backdrop) morph.backdrop(L, S, poses[0], px);
-        drawGhosts(L, S, poses, px);
+        drawGhosts(L, S, poses, px, Math.sqrt(GHOSTS / n));
         L.globalCompositeOperation = 'source-over';
         drawPose(L, S, poses[0]);
-        const r0 = poses[0].ribbons[0].pts;
+        const r0 = poses[0].ribbons[morph.anchorRibbon || 0].pts;
         anchor = r0[r0.length >> 1];
       }
-
-      // 2. background: near-black, a breath of light behind the body
-      g.setTransform(1, 0, 0, 1, 0, 0);
-      g.globalCompositeOperation = 'source-over';
-      g.filter = 'none';
-      g.fillStyle = '#06070b';
-      g.fillRect(0, 0, W, H);
       const bx = ox + anchor[0] * U, by = oy - anchor[1] * U;
-      const rad = H * (0.62 - 0.22 * S.ten + 0.25 * S.rel);
-      const bg = g.createRadialGradient(bx, by, 0, bx, by, rad);
-      const amb = 0.10 + 0.10 * S.glow + 0.25 * S.rel;
+      // release: one thin ring leaving the body as tension lets go
+      if (S.rel > 0.02 && !morph.ownRelease) {
+        const rr = B * (0.10 + 0.50 * Math.pow(clamp(S.relAge / 2.2, 0, 1), 0.6));
+        L.setTransform(1, 0, 0, 1, 0, 0);
+        L.globalCompositeOperation = 'lighter';
+        L.strokeStyle = css(S.C.core, 0.38 * S.rel * Math.pow(clamp(1 - S.relAge / 2.0, 0, 1), 1.5));
+        L.lineWidth = Math.max(1, (B / 720) * (1 + 1.5 * S.rel));
+        L.beginPath(); L.arc(bx, by, rr, 0, TAU); L.stroke();
+      }
+
+      // 2. quarter resolution: ambient light, bloom, vignette
+      const s = this.sctx, f = this.fctx, k = B / 720 / DIV;
+      s.globalCompositeOperation = 'copy';
+      s.imageSmoothingQuality = 'medium';
+      s.drawImage(this.layer, 0, 0, w, h);
+      f.globalCompositeOperation = 'source-over';
+      f.globalAlpha = 1;
+      f.filter = 'none';
+      f.fillStyle = '#06070b';
+      f.fillRect(0, 0, w, h);
+      const sx = bx / DIV, sy = by / DIV;
+      const rad = (B / DIV) * (0.62 - 0.22 * S.ten + 0.25 * S.rel);
+      const bg = f.createRadialGradient(sx, sy, 0, sx, sy, rad);
+      const amb = 0.10 + 0.10 * S.glow + 0.25 * S.rel + 0.10 * S.ten;
       bg.addColorStop(0, css(S.C.deep, amb));
       bg.addColorStop(0.5, css(S.C.deep, amb * 0.35));
       bg.addColorStop(1, css(S.C.deep, 0));
-      g.fillStyle = bg;
-      g.fillRect(0, 0, W, H);
+      f.fillStyle = bg;
+      f.fillRect(0, 0, w, h);
+      f.globalCompositeOperation = 'lighter';
+      f.globalAlpha = Math.min(1, 0.55 * (0.45 + 0.75 * S.glow) + 0.5 * S.rel + 0.3 * S.ten);
+      f.filter = `blur(${(26 * k * (1 - 0.45 * S.ten)).toFixed(2)}px)`;
+      f.drawImage(this.small, 0, 0);
+      f.filter = 'none';
+      // tight glow: the quarter-res body, upscaled, is its own few-pixel blur
+      f.globalAlpha = Math.min(1, 0.6 + 0.3 * S.ten);
+      f.drawImage(this.small, 0, 0);
+      f.globalAlpha = 1;
+      f.globalCompositeOperation = 'source-over';
+      const R = Math.hypot(w, h) / 2;
+      const vg = f.createRadialGradient(w / 2, h / 2, R * (0.45 - 0.15 * S.ten), w / 2, h / 2, R * 1.05);
+      vg.addColorStop(0, 'rgba(0,0,0,0)');
+      vg.addColorStop(1, `rgba(0,0,0,${(0.6 + 0.3 * S.ten).toFixed(3)})`);
+      f.fillStyle = vg;
+      f.fillRect(0, 0, w, h);
 
-      // 3. release: one thin ring leaving the body
-      if (S.rel > 0.02 && !morph.ownRelease) {
-        const rr = H * (0.10 + 0.55 * Math.pow(S.relAge / 1.5, 0.6));
-        g.strokeStyle = css(S.C.core, 0.5 * S.rel);
-        g.lineWidth = Math.max(1, H / 720 * (1 + 3 * S.rel));
-        g.beginPath(); g.arc(bx, by, rr, 0, TAU); g.stroke();
-      }
-
-      // 4. bloom + sharp body. Blurs run on downsampled copies: much cheaper,
-      // and the upscale only softens them further.
-      const k = H / 720;
-      g.globalCompositeOperation = 'lighter';
-      g.imageSmoothingQuality = 'high';
-      g.globalAlpha = 0.55 * (0.45 + 0.75 * S.glow) + 0.5 * S.rel + 0.25 * S.ten;
-      g.drawImage(this.blurred(0, 4, 26 * k * (1 - 0.45 * S.ten)), 0, 0, W, H);
-      g.globalAlpha = 0.65 + 0.3 * S.ten;
-      g.drawImage(this.blurred(1, 2, 5 * k), 0, 0, W, H);
+      // 3. full resolution: the soft field upscaled, then the sharp body
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.imageSmoothingQuality = 'medium';
       g.globalAlpha = 1;
+      g.globalCompositeOperation = 'copy';
+      g.drawImage(this.soft, 0, 0, W, H);
       g.globalCompositeOperation = 'source-over';
       g.drawImage(this.layer, 0, 0);
-
-      // 5. vignette, closing in with tension
-      const vg = g.createRadialGradient(W / 2, H / 2, H * (0.42 - 0.12 * S.ten), W / 2, H / 2, H * 1.0);
-      vg.addColorStop(0, 'rgba(0,0,0,0)');
-      vg.addColorStop(1, `rgba(0,0,0,${(0.55 + 0.3 * S.ten).toFixed(3)})`);
-      g.fillStyle = vg;
-      g.fillRect(0, 0, W, H);
       return S;
     }
   }

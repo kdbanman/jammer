@@ -45,7 +45,8 @@
 
   function draw(t) {
     if (!traj) return;
-    renderer.render(traj, t, morph);
+    // the picture runs audio_lag_s behind the audio clock so the two align
+    renderer.render(traj, t - traj.lag, morph);
     $('fill').style.width = `${(100 * t) / traj.duration}%`;
     $('time').textContent = `${fmt(t)} / ${fmt(traj.duration)}`;
   }
