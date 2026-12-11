@@ -13,8 +13,14 @@ descriptor statistics -- negatives a purely reactive body cannot separate.
 
 Two further terms, on by default: the effort price per frame is
 effort * exp(-effort_alpha * level(t)) (moving is cheap when the music is
-loud, dear when it is quiet), and a frame-aligned sync head (see sync_loss)
-that pays for movement landing on the sound.
+loud, dear when it is quiet), and an accent term (see accent_corr) that pays
+for sudden speed-ups landing on the onsets of the sound.
+
+--data is either a glob of E0 signal files (default) or the corpus export
+directory; with the export, training uses its train split and the periodic
+check a fixed subset of its val split. --slow picks what the slow pathway is
+given: long (the full body), short (forecasts of the acoustic short-context
+model) or none (the reactive body).
 
 --reference full|fast trains the same heads with no body, directly on the
 controller's causal inputs over burn-in + window (a ceiling for any body) or
@@ -36,11 +42,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import bodydata as bd
-from .body import FAST_LAG, N_COORD, SLOW_EVERY, Body
+from .body import N_COORD, SLOW_EVERY, Body, lag_fast
 
 EMB = 64
-SYNC_EMB = 32
-SYNC_SHIFTS = [s * d for d in (2, 3, 5, 10, 15, 20, 25, 30) for s in (-1, 1)]  # frames: +-0.04, +-0.06, +-0.1 .. +-0.6 s
 
 
 class MusicEncoder(nn.Module):
@@ -66,12 +70,9 @@ class Heads(nn.Module):
     "velocity" (frame-to-frame differences only) or "raw".
     """
 
-    def __init__(self, n_in=N_COORD, observe="demean", n_fast=12):
+    def __init__(self, n_in=N_COORD, observe="demean"):
         super().__init__()
         self.observe_mode = observe
-        # sync head: memoryless per-frame observer, 5-frame causal conv on the music
-        self.sync_obs = nn.Sequential(nn.Linear(2 * N_COORD, 64), nn.GELU(), nn.Linear(64, SYNC_EMB))
-        self.sync_mus = nn.Sequential(nn.Conv1d(n_fast, 64, bd.SYNC_CTX + 1), nn.GELU(), nn.Conv1d(64, SYNC_EMB, 1))
         self.conv = nn.Sequential(
             nn.Conv1d(n_in, 64, 5, stride=2, padding=2),
             nn.GELU(),
@@ -83,7 +84,7 @@ class Heads(nn.Module):
         self.fc = nn.Sequential(nn.Linear(64 * 13, 128), nn.GELU())
         self.obs_now, self.obs_next = nn.Linear(128, EMB), nn.Linear(128, EMB)
         self.enc_now, self.enc_next = MusicEncoder(), MusicEncoder()
-        self.log_scale = nn.Parameter(torch.full((3,), np.log(10.0)))  # now, next, sync
+        self.log_scale = nn.Parameter(torch.full((2,), np.log(10.0)))  # now, next
 
     def embed(self, x):
         """x[B, T, n_in] -> (now, next) unit embeddings."""
@@ -103,17 +104,17 @@ class Heads(nn.Module):
         return self.embed(x)
 
     def scales(self):
-        return self.log_scale.clamp(max=np.log(50.0)).exp()  # now, next, sync
+        return self.log_scale.clamp(max=np.log(50.0)).exp()  # now, next
 
 
-def reference_input(b, kind):
+def reference_input(b, kind, fast_lags):
     """Observer input for the no-body references, at 25 Hz, with the
     controller's availability lags. "fast": lagged fast features of the
     observed window. "full": lagged fast and slow (held) features over
     burn-in + window, i.e. everything the controller is given."""
     fast, slow, burn = b["fast"], b["slow"], b["burn"]
-    B, L, nf = fast.shape
-    x = torch.cat([fast.new_zeros(B, FAST_LAG, nf), fast[:, : L - FAST_LAG]], 1)
+    B = len(fast)
+    x = lag_fast(fast, fast_lags)
     if kind == "fast":
         x = x[:, burn:]
     else:
@@ -122,34 +123,22 @@ def reference_input(b, kind):
     return x.reshape(B, x.shape[1] // 2, 2, -1).mean(2)
 
 
-def sync_loss(heads, q_obs, v_obs, sync_fast, noise, exclude=None):
-    """Frame-aligned contrastive term at 50 Hz.
+def accent(x):
+    """[B, L] -> sudden rises: x minus its centred 0.5 s mean, rectified."""
+    m = F.avg_pool1d(x[:, None], 25, stride=1, padding=12, count_include_pad=False)[:, 0]
+    return F.relu(x - m)
 
-    The observer is memoryless: frame t of the window is embedded from
-    (q_t minus the window mean, 0.2 q'_t) plus noise, nothing else. The music
-    side embeds the fast features the controller receives at that frame
-    (those of t - FAST_LAG, with 4 more past frames). A window's score
-    against a music sequence is the mean over its 200 frames of the
-    per-frame cosine. Negatives: the other windows of the batch, and the
-    window's own music shifted by +-0.1 .. +-0.6 s. With no memory in the
-    observer, movement that trails the sound by more than the availability
-    lag loses to a shifted copy.
-    Returns loss, top-1 accuracy, and the fraction of windows whose aligned
-    score beats all of their shifted copies."""
-    B, m = len(q_obs), bd.SYNC_MARGIN
-    x = torch.cat([q_obs - q_obs.mean(1, keepdim=True), 0.2 * v_obs], 2)
-    if noise > 0:
-        x = x + noise * torch.randn_like(x)
-    M = F.normalize(heads.sync_obs(x), dim=2)
-    A = F.normalize(heads.sync_mus(sync_fast.transpose(1, 2)).transpose(1, 2), dim=2)  # [B, OBS + 2 m, E]
-    cross = torch.einsum("ite,jte->ij", M, A[:, m : m + bd.OBS]) / bd.OBS
-    shifted = torch.stack([(M * A[:, m + d : m + d + bd.OBS]).sum(2).mean(1) for d in SYNC_SHIFTS], 1)
-    own = cross.diag()
-    if exclude is not None:
-        cross = cross.masked_fill(exclude, -1e9)
-    logits = heads.scales()[2] * torch.cat([cross, shifted], 1)
-    y = torch.arange(B)
-    return F.cross_entropy(logits, y), (logits.argmax(1) == y).float().mean(), (own[:, None] > shifted).all(1).float().mean()
+
+def accent_corr(v_obs, onset_in):
+    """Mean over windows of the correlation, within the window, between the
+    movement accent (accent of limb speed, 50 Hz) and the onset accent
+    (accent of the flux column exactly as the controller received it, i.e.
+    delayed by its availability lag and no more). v_obs[B, L, 16],
+    onset_in[B, L]. Any further delay between sound and movement lowers it."""
+    speed = torch.sqrt((v_obs[:, :, :13] ** 2).sum(2) + 1e-4)
+    a, o = accent(speed), accent(onset_in)
+    a, o = a - a.mean(1, keepdim=True), o - o.mean(1, keepdim=True)
+    return ((a * o).sum(1) / (a.norm(dim=1) * o.norm(dim=1) + 1e-6)).mean()
 
 
 def info_nce(zm, zt, scale, exclude=None):
@@ -163,10 +152,18 @@ def info_nce(zm, zt, scale, exclude=None):
     return loss, (logits.argmax(1) == y).float().mean()
 
 
-def load_split(pattern, test_names):
-    """-> train tracks, test tracks, stats (fitted on train only)."""
-    paths = sorted(glob.glob(pattern))
-    raw = [bd.load_track(p) for p in paths]
+VAL_TRACKS = 16  # export: tracks of the val split used for the periodic check
+
+
+def load_split(data, test_names, slow="long"):
+    """-> train tracks, check tracks, stats (fitted on train only). data: a
+    glob of E0 files (check tracks = test_names) or the export directory
+    (train split; check tracks = a fixed subset of the val split)."""
+    if os.path.isdir(data):
+        train, stats = bd.prepare(bd.load_export_corpus(data, slow, "train"))
+        test, _ = bd.prepare(bd.load_export_corpus(data, slow, "val", limit=VAL_TRACKS), stats)
+        return train, test, stats
+    raw = [bd.load_track(p) for p in sorted(glob.glob(data))]
     train, stats = bd.prepare([t for t in raw if t["name"] not in test_names])
     test, _ = bd.prepare([t for t in raw if t["name"] in test_names], stats)
     return train, test, stats
@@ -186,10 +183,10 @@ def load_ckpt(path):
     a = ck["args"]
     body = None
     if not a["reference"]:
-        body = Body(ck["n_fast"], ck["n_slow"], use_slow=not a["no_slow"])
+        body = Body(ck["n_fast"], ck["n_slow"], use_slow=a["slow"] != "none", fast_lags=ck["fast_lags"])
         body.load_state_dict(ck["body"])
         body.eval()
-    heads = Heads(ck["n_in"], a["observe"], ck["n_fast"])
+    heads = Heads(ck["n_in"], a["observe"])
     heads.load_state_dict(ck["heads"])
     return body, heads.eval(), ck
 
@@ -197,7 +194,7 @@ def load_ckpt(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
-    ap.add_argument("--data", default="data/signals/*.npz")
+    ap.add_argument("--data", default="data/signals/*.npz", help="glob of E0 files, or the export directory")
     ap.add_argument("--test", default="blokone_the_storm", help="comma-separated held-out track names")
     ap.add_argument("--out", default="out/e3")
     ap.add_argument("--steps", type=int, default=100000)
@@ -205,12 +202,13 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--noise", type=float, default=0.25, help="observer noise sigma on q")
-    ap.add_argument("--effort", type=float, default=0.03, help="weight of mean u^2")
+    ap.add_argument("--effort", type=float, default=0.05, help="weight of mean u^2")
     ap.add_argument("--effort-alpha", type=float, default=0.7, help="effort price = effort * exp(-alpha * level); 0 = flat")
-    ap.add_argument("--w-sync", type=float, default=1.0, help="weight of the frame-aligned sync term; 0 = off")
+    ap.add_argument("--w-accent", type=float, default=1.0, help="weight of the accent correlation term; 0 = off")
     ap.add_argument("--w-now", type=float, default=1.0)
     ap.add_argument("--w-next", type=float, default=1.0)
-    ap.add_argument("--no-slow", action="store_true", help="reactive body: no slow features")
+    ap.add_argument("--slow", choices=["long", "short", "none"], default="long", help="slow inputs; none = reactive body")
+    ap.add_argument("--no-slow", action="store_true", help="same as --slow none")
     ap.add_argument("--shuffle-slow", action="store_true", help="slow features from another track/time")
     ap.add_argument("--no-demean", action="store_true", help="observer sees raw q, static pose included")
     ap.add_argument("--observe-velocity", action="store_true", help="observer sees 25 Hz differences of q only")
@@ -226,18 +224,20 @@ def main():
     ap.add_argument("--eval-every", type=int, default=250)
     args = ap.parse_args()
     args.observe = "velocity" if args.observe_velocity else "raw" if args.no_demean else "demean"
+    args.slow = "none" if args.no_slow else args.slow
 
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    train, test, stats = load_split(args.data, args.test.split(","))
+    train, test, stats = load_split(args.data, args.test.split(","), args.slow)
+    lags = train[0]["fast_lags"]
     n_fast, n_slow = train[0]["fast"].shape[1], train[0]["slow"].shape[1]
     print(f"{len(train)} train / {len(test)} test tracks, fast {n_fast}, slow {n_slow}")
 
-    body = None if args.reference else Body(n_fast, n_slow, use_slow=not args.no_slow)
+    body = None if args.reference else Body(n_fast, n_slow, use_slow=args.slow != "none", fast_lags=lags)
     n_in = {None: N_COORD, "fast": n_fast, "full": n_fast + n_slow}[args.reference]
-    dims = dict(n_fast=n_fast, n_slow=n_slow, n_in=n_in)
-    heads = Heads(n_in, args.observe, n_fast)
+    dims = dict(n_fast=n_fast, n_slow=n_slow, n_in=n_in, fast_lags=lags)
+    heads = Heads(n_in, args.observe)
     params = (list(body.parameters()) if body else []) + list(heads.parameters())
     if body:
         print(f"controller params {sum(p.numel() for p in body.parameters())}")
@@ -261,16 +261,16 @@ def main():
             effort = (out["u"] ** 2).mean()
             priced = (torch.exp(-args.effort_alpha * b["level"])[..., None] * out["u"] ** 2).mean()
         else:
-            zm_now, zm_next = heads.embed(reference_input(b, args.reference))
+            zm_now, zm_next = heads.embed(reference_input(b, args.reference, lags))
             effort = priced = torch.zeros(())
         s_now, s_next = heads.scales()[:2]
         near = bd.near_mask(b["track"], b["t0"])
-        l_sync = a_sync = a_shift = torch.zeros(())
-        if body and args.w_sync > 0:
-            l_sync, a_sync, a_shift = sync_loss(heads, q_obs, out["v"][:, burn:], b["sync"], args.noise, near)
+        acc_corr = torch.zeros(())
+        if body and args.w_accent > 0:
+            acc_corr = accent_corr(out["v"][:, burn:], out["fast_in"][:, burn:, bd.FLUX_COL])
         l_now, a_now = info_nce(zm_now, heads.enc_now(b["now"]), s_now, near)
         l_next, a_next = info_nce(zm_next, heads.enc_next(b["next"]), s_next, near)
-        loss = args.w_now * l_now + args.w_next * l_next + args.w_sync * l_sync + args.effort * priced
+        loss = args.w_now * l_now + args.w_next * l_next + args.effort * priced - args.w_accent * acc_corr
         opt.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(params, 1.0)
@@ -296,9 +296,7 @@ def main():
                     lv = b["level"][:, burn:].mean(1)  # per-window level vs per-window motion energy
                     en = (out["v"][:, burn:] ** 2).sum(2).mean(1)
                     rec.update(
-                        nce_sync=l_sync.item(),
-                        acc_sync=a_sync.item(),
-                        acc_shift=a_shift.item(),
+                        accent_corr=acc_corr.item(),
                         level_energy_corr=torch.corrcoef(torch.stack([lv, en]))[0, 1].item(),
                         effort=effort.item(),
                         u_sat=(out["u"].abs() > 0.95).float().mean().item(),
@@ -312,7 +310,7 @@ def main():
             if test and (step % args.eval_every == 0 or done):
                 from .eval_body import retrieval
 
-                r = retrieval(body, heads, test, vars(args), mode="burnin")
+                r = retrieval(body, heads, test, vars(args), mode="burnin", lags=lags)
                 rec.update({f"test_{k}": r["same"][k] for k in ("now_top1", "next_top1", "next_top5", "next_nce")})
                 rec.update({f"test_matched_{k}": r["matched"][k] for k in ("next_top1", "next_top5", "next_nce")})
                 heads.train()

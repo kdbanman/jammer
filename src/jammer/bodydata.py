@@ -25,8 +25,19 @@ A prepared track is
 with T50 a multiple of 10, T5 = T50 / 10, T10 = T50 / 5.
 
 Two sources: the local E0 signal files (`load_e0_track`) and the corpus
-export (`load_export_track`). `prepare` turns raw tracks from either into
-prepared ones using statistics of the training tracks only.
+export (`load_export_track` / `load_export_corpus`). `prepare` turns raw
+tracks from either into prepared ones using statistics of the training
+tracks only.
+
+Export tracks are "lazy": `fast` and `slow` stay raw float16 memory maps and
+are standardised window by window, so 2,000 tracks cost a few hundred MB per
+process (the maps are shared between processes). Always read features
+through `fast_of` / `slow_of`.
+
+`fast_lags` (per column, frames) says how late each fast column may be used:
+6 everywhere for the E0 files; for the export 1 for the acoustic columns
+(row f uses audio up to the end of frame f, so it is usable at frame f + 1)
+and 6 for LM surprise and entropy.
 """
 
 import json
@@ -34,8 +45,6 @@ import os
 
 import numpy as np
 import torch
-
-from .body import FAST_LAG
 
 FPS = 50
 SLOW_EVERY = 10  # 50 Hz frames per slow step
@@ -49,8 +58,15 @@ SLOW_WINDOWS_S = (4, 16, 64)
 GRID = 5 * SLOW_EVERY  # frames between points of the present-matching grid (1 s)
 NBR_K = 8
 LEVEL_COLS = (N_DESC, N_DESC + 1)  # loudness (rms) and low-band energy, in both formats
-SYNC_MARGIN = 30  # frames (0.6 s) of fast features either side of the window for the sync head
-SYNC_CTX = 4  # extra past frames for its causal 5-frame convolution
+FLUX_COL = N_DESC - 1  # onset strength, in both formats
+E0_LAGS = [6] * 12
+EXPORT_LAGS = [1] * 12 + [6, 6]  # acoustic columns | nll, entropy
+# floors for the raw export columns rms_db and lowband_db (digital silence is -95 / -50)
+EXPORT_FLOOR = np.array([-np.inf] * 9 + [-60.0, 0.0] + [-np.inf] * 3, np.float32)
+SLOW_VARIANTS = {
+    "long": ("long_mu", "long_logvar", "long_pdrop", "long_hidden"),  # 54 + 54 + 6 + 256 = 370
+    "short": ("short_mu", "short_logvar", "short_pdrop"),  # 114
+}
 
 
 # -- loaders (raw, unstandardised) -------------------------------------------
@@ -75,44 +91,107 @@ def load_e0_track(path):
     dj = os.path.splitext(path)[0] + ".drops.json"
     if os.path.exists(dj):
         drops = json.load(open(dj))["drops_s"]
-    return dict(name=name, fast=fast, slow=None, labels={}, drops=drops)
+    return dict(name=name, fast=fast, slow=None, labels={}, drops=drops, fast_lags=E0_LAGS)
 
 
-# Key names of the corpus export. ASSUMED until the export exists: adjust
-# here (and only here) when the real files arrive.
-EXPORT_KEYS = dict(fast="fast", fc_mean="forecast_mean", fc_logvar="forecast_logvar", drop="drop_prob", hidden="hidden")
+def _export_slow(d, variant):
+    n = len(d["d"])
+    return np.concatenate([d[k].reshape(n, -1) for k in SLOW_VARIANTS[variant]], 1).astype(np.float16)
 
 
-def load_export_track(path):
-    """STUB for the corpus export format -- written against the agreed shapes,
-    not yet run on a real file.
+def load_export_track(path, slow="long"):
+    """One track of the corpus export (data/export/README.md): `path` is
+    tracks/<name>.npz, with its 50 Hz features in fast/<name>.npy.
 
-    Per-track npz with
-      fast[T50,14]           9-dim descriptor, rms, lowband, centroid, nll, entropy
-      forecast means/logvars [T5,6,9]   (6 future windows x 9 descriptor dims)
-      drop probabilities     [T5,6]
-      hidden                 [T5,256]
-      label_*                arrays, kept as `labels` for analysis only
-    Row j of every 5 Hz array is assumed to be computed from audio up to the
-    end of 5 Hz step j; if the export stamps rows differently, shift here.
-    slow = [means, logvars, drop probs, hidden] flattened: 54+54+6+256 = 370.
-    """
+    Timing. 5 Hz row t was computed from audio before t * 0.2 s and may be
+    shown from (t + 1) * 0.2 s, i.e. from frame 10 (t + 1). That is exactly
+    when the controller first uses slow[t] (one 5 Hz step late), so
+    slow[j] = export row j with no further shift. Fast row f covers audio
+    [f/50, (f+1)/50) s and is not shifted; `EXPORT_LAGS` delays the acoustic
+    columns by 1 frame and nll / entropy by 6.
+
+    slow: "long" (long_mu, long_logvar, long_pdrop, long_hidden: 370
+    columns), "short" (short_mu, short_logvar, short_pdrop: 114) or "none"
+    (a single zero column; the reactive body does not read it).
+    Returns a raw lazy track; arrays are float16 (fast memory-mapped)."""
     d = np.load(path)
-    K = EXPORT_KEYS
-    fast = d[K["fast"]].astype(np.float32)
-    n5 = min(len(fast) // SLOW_EVERY, len(d[K["hidden"]]))
-    slow = np.concatenate(
-        [
-            d[K["fc_mean"]][:n5].reshape(n5, -1),
-            d[K["fc_logvar"]][:n5].reshape(n5, -1),
-            d[K["drop"]][:n5].reshape(n5, -1),
-            d[K["hidden"]][:n5].reshape(n5, -1),
-        ],
-        axis=1,
-    ).astype(np.float32)
+    fast = np.load(path.replace(os.sep + "tracks" + os.sep, os.sep + "fast" + os.sep)[:-4] + ".npy", mmap_mode="r")
+    n5 = min(len(d["d"]), len(fast) // SLOW_EVERY)
+    s = np.zeros((n5, 1), np.float16) if slow == "none" else _export_slow(d, slow)[:n5]
     labels = {k[len("label_") :]: d[k] for k in d.files if k.startswith("label_")}
-    name = os.path.splitext(os.path.basename(path))[0]
-    return dict(name=name, fast=fast[: n5 * SLOW_EVERY], slow=slow, labels=labels, drops=[])
+    return dict(
+        name=os.path.basename(path)[:-4],
+        fast=fast[: n5 * SLOW_EVERY],
+        slow=s,
+        labels=labels,
+        drops=[float(x) for x in d["label_drops"]],
+        fast_lags=EXPORT_LAGS,
+        fast_floor=EXPORT_FLOOR,
+        lazy=True,
+    )
+
+
+def export_index(root):
+    return json.load(open(os.path.join(root, "index.json")))["tracks"]
+
+
+def _slow_cache(root, variant):
+    """All tracks' slow features of one variant in a single float16 memory
+    map (built on first use under <root>/cache/): -> array, {name: (a, b)}."""
+    base = os.path.join(root, "cache", f"slow_{variant}")
+    if not os.path.exists(base + ".json"):
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        index = export_index(root)
+        width = sum({"mu": 54, "logvar": 54, "pdrop": 6, "hidden": 256}[k.split("_")[1]] for k in SLOW_VARIANTS[variant])
+        out = np.lib.format.open_memmap(base + ".tmp.npy", "w+", np.float16, (sum(t["steps"] for t in index), width))
+        offsets, a = {}, 0
+        for t in index:
+            x = _export_slow(np.load(os.path.join(root, "tracks", t["name"] + ".npz")), variant)
+            out[a : a + len(x)] = x
+            offsets[t["name"]] = (a, a + len(x))
+            a += len(x)
+        out.flush()
+        del out
+        os.replace(base + ".tmp.npy", base + ".npy")
+        json.dump(offsets, open(base + ".json", "w"))
+    return np.load(base + ".npy", mmap_mode="r"), json.load(open(base + ".json"))
+
+
+def load_export_corpus(root, slow="long", split="train", names=None, limit=None, seed=0):
+    """Raw lazy tracks of one split of the export (or the named tracks; a
+    name may omit the "case/" prefix). limit: a fixed random subset."""
+    index = export_index(root)
+    if names is not None:
+        by = {t["name"].split("/")[-1]: t for t in index}
+        index = [by[n.split("/")[-1]] for n in names]
+    else:
+        index = [t for t in index if t["split"] == split]
+        if limit and limit < len(index):
+            keep = np.sort(np.random.default_rng(seed).choice(len(index), limit, replace=False))
+            index = [index[i] for i in keep]
+    cache, offsets = _slow_cache(root, slow) if slow != "none" else (None, None)
+    out = []
+    for t in index:
+        fast = np.load(os.path.join(root, "fast", t["name"] + ".npy"), mmap_mode="r")
+        n5 = min(t["steps"], len(fast) // SLOW_EVERY)
+        a = offsets[t["name"]][0] if cache is not None else 0
+        s = cache[a : a + n5] if cache is not None else np.zeros((n5, 1), np.float16)
+        d = np.load(os.path.join(root, "tracks", t["name"] + ".npz"))
+        out.append(
+            dict(
+                name=t["name"].split("/")[-1],
+                key=t["name"],
+                fast=fast[: n5 * SLOW_EVERY],
+                slow=s,
+                labels={},
+                drops=[float(x) for x in d["label_drops"]],
+                fast_lags=EXPORT_LAGS,
+                fast_floor=EXPORT_FLOOR,
+                lazy=True,
+                info={k: t[k] for k in ("artist", "title", "licence", "duration", "split")},
+            )
+        )
+    return out
 
 
 def load_track(path):
@@ -148,35 +227,67 @@ def slow_standin(fast):
 
 # -- standardisation -----------------------------------------------------------
 def _stats(arrays):
-    x = np.concatenate(arrays, 0).astype(np.float64)
-    return x.mean(0).astype(np.float32), (x.std(0) + 1e-6).astype(np.float32)
+    """Per-column mean and std over the rows of all arrays (an iterable;
+    accumulated one array at a time)."""
+    n, s1, s2 = 0, 0.0, 0.0
+    for x in arrays:
+        x = np.asarray(x, np.float64)
+        n, s1, s2 = n + len(x), s1 + x.sum(0), s2 + (x * x).sum(0)
+    mean = s1 / n
+    return mean.astype(np.float32), (np.sqrt(np.maximum(s2 / n - mean**2, 0)) + 1e-6).astype(np.float32)
 
 
-def prepare(raw_tracks, stats=None):
-    """Standardise raw tracks and add slow stand-in / music targets.
-    stats=None fits the statistics on these tracks (pass training tracks);
-    otherwise the given statistics are applied. Returns (tracks, stats)."""
+def _raw_fast(t, a=None, b=None):
+    x = np.asarray(t["fast"][a:b], np.float32)
+    return np.maximum(x, t["fast_floor"]) if "fast_floor" in t else x
+
+
+def fast_of(track, a=None, b=None):
+    """Standardised float32 fast features, frames [a, b), of a prepared track."""
+    if "norm" not in track:
+        return track["fast"][a:b]
+    return (_raw_fast(track, a, b) - track["norm"]["fast_mean"]) / track["norm"]["fast_std"]
+
+
+def slow_of(track, a=None, b=None):
+    """Standardised float32 slow features, 5 Hz rows [a, b)."""
+    if "norm" not in track:
+        return track["slow"][a:b]
+    return (np.asarray(track["slow"][a:b], np.float32) - track["norm"]["slow_mean"]) / track["norm"]["slow_std"]
+
+
+def prepare(raw_tracks, stats=None, fit_sample=300):
+    """Standardise raw tracks and add slow stand-in, music targets, level and
+    the present-matching tables. stats=None fits the statistics on these
+    tracks (pass training tracks; at most `fit_sample` of them, a fixed
+    random subset, are read for it); otherwise the given statistics are
+    applied. Lazy tracks keep raw arrays and standardise on access.
+    Returns (tracks, stats)."""
     fit = stats is None
     stats = {} if fit else stats
+    sample = np.arange(len(raw_tracks))
+    if fit and len(sample) > fit_sample:
+        sample = np.sort(np.random.default_rng(0).choice(len(sample), fit_sample, replace=False))
     if fit:
-        stats["fast_mean"], stats["fast_std"] = _stats([t["fast"] for t in raw_tracks])
+        stats["fast_mean"], stats["fast_std"] = _stats(_raw_fast(raw_tracks[i]) for i in sample)
     out = []
     for t in raw_tracks:
         T = len(t["fast"]) // SLOW_EVERY * SLOW_EVERY
-        fast = ((t["fast"][:T] - stats["fast_mean"]) / stats["fast_std"]).astype(np.float32)
-        slow = slow_standin(fast) if t["slow"] is None else t["slow"][: T // SLOW_EVERY]
-        out.append({**t, "fast": fast, "slow": slow})
-    if fit:
-        stats["slow_mean"], stats["slow_std"] = _stats([t["slow"] for t in out])
-    for t in out:
-        t["slow"] = ((t["slow"] - stats["slow_mean"]) / stats["slow_std"]).astype(np.float32)
-        T = len(t["fast"])
-        t["music"] = t["fast"][:, :N_DESC].reshape(T // MUSIC_EVERY, MUSIC_EVERY, N_DESC).mean(1)
+        fast = ((_raw_fast(t, 0, T) - stats["fast_mean"]) / stats["fast_std"]).astype(np.float32)
+        t = {**t, "slow": slow_standin(fast) if t["slow"] is None else t["slow"][: T // SLOW_EVERY]}
+        t["music"] = fast[:, :N_DESC].reshape(T // MUSIC_EVERY, MUSIC_EVERY, N_DESC).mean(1)
+        t["level"] = causal_level(fast)
+        t["fast"] = t["fast"][:T] if t.get("lazy") else fast
         t["summ"] = now_summary(t)
-        t["level"] = causal_level(t["fast"])
+        out.append(t)
     if fit:
-        stats["summ_mean"], stats["summ_std"] = _stats([t["summ"] for t in out])
+        stats["slow_mean"], stats["slow_std"] = _stats(out[i]["slow"] for i in sample)
+        stats["summ_mean"], stats["summ_std"] = _stats(out[i]["summ"] for i in sample)
     for t in out:
+        if t.get("lazy"):
+            t["norm"] = stats
+        else:
+            t["slow"] = ((t["slow"] - stats["slow_mean"]) / stats["slow_std"]).astype(np.float32)
         t["summ"] = ((t["summ"] - stats["summ_mean"]) / stats["summ_std"]).astype(np.float32)
         t["nbr"] = neighbour_table(t["summ"])
     return out, stats
@@ -270,7 +381,7 @@ def window(track, t0, burn):
     """Controller inputs for a sequence of `burn` frames of burn-in followed
     by the observed window starting at frame t0 (both multiples of 10)."""
     a = t0 - burn
-    return track["fast"][a : t0 + OBS], track["slow"][a // SLOW_EVERY : (t0 + OBS) // SLOW_EVERY]
+    return fast_of(track, a, t0 + OBS), slow_of(track, a // SLOW_EVERY, (t0 + OBS) // SLOW_EVERY)
 
 
 def collate(tracks, picks, burn, slow_picks=None, delta=True):
@@ -284,8 +395,6 @@ def collate(tracks, picks, burn, slow_picks=None, delta=True):
         now=f([music_now(tracks[i], t0) for i, t0 in picks]),
         next=f([music_next(tracks[i], t0, delta) for i, t0 in picks]),
         level=f([tracks[i]["level"][t0 - burn : t0 + OBS] for i, t0 in picks]),
-        # fast features for the sync head: row k is frame t0 - FAST_LAG - SYNC_MARGIN - SYNC_CTX + k
-        sync=f([tracks[i]["fast"][t0 - FAST_LAG - SYNC_MARGIN - SYNC_CTX : t0 + OBS - FAST_LAG + SYNC_MARGIN] for i, t0 in picks]),
         track=torch.tensor([i for i, _ in picks]),
         t0=torch.tensor([t0 for _, t0 in picks]),
         burn=burn,

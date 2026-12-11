@@ -236,28 +236,118 @@ def test_sample_batch_shuffle_slow_and_short_tracks():
     assert not np.array_equal(a["slow"][0].numpy(), tracks[i]["slow"][(s - 200) // 10 : (s + 200) // 10])
 
 
-def test_export_loader(tmp_path):
+def fake_export(root, names=("a", "b", "c"), T5=400):
     r = np.random.default_rng(0)
-    T5 = 400
-    K = bd.EXPORT_KEYS
-    np.savez(
-        tmp_path / "x.npz",
-        **{
-            K["fast"]: r.normal(size=(T5 * 10 + 3, 14)).astype(np.float32),
-            K["fc_mean"]: r.normal(size=(T5, 6, 9)).astype(np.float32),
-            K["fc_logvar"]: r.normal(size=(T5, 6, 9)).astype(np.float32),
-            K["drop"]: r.uniform(size=(T5, 6)).astype(np.float32),
-            K["hidden"]: r.normal(size=(T5, 256)).astype(np.float32),
-            "label_section": np.zeros(T5, np.int64),
-        },
-    )
-    raw = bd.load_track(str(tmp_path / "x.npz"))
-    assert raw["fast"].shape == (4000, 14) and raw["slow"].shape == (400, 370) and "section" in raw["labels"]
+    (root / "tracks").mkdir()
+    (root / "fast").mkdir()
+    index = []
+    for k, name in enumerate(names):
+        f16 = lambda *shape: r.normal(size=shape).astype(np.float16)
+        np.savez(
+            root / "tracks" / f"{name}.npz",
+            d=r.normal(size=(T5, 9)).astype(np.float32),
+            long_mu=f16(T5, 6, 9), long_logvar=f16(T5, 6, 9), long_pdrop=r.uniform(0, 0.2, size=(T5, 6)).astype(np.float16),
+            long_hidden=f16(T5, 256), short_mu=f16(T5, 6, 9), short_logvar=f16(T5, 6, 9),
+            short_pdrop=r.uniform(size=(T5, 6)).astype(np.float16), label_drops=np.array([30.0, 50.0], np.float32),
+        )
+        np.save(root / "fast" / f"{name}.npy", f16(T5 * 10 + 3, 14))
+        index.append(dict(name=name, split=["train", "train", "test"][k % 3], steps=T5, artist="x", title="y", licence="z", duration=T5 / 5))
+    import json
+
+    json.dump(dict(fast_columns=[], tracks=index), open(root / "index.json", "w"))
+
+
+def test_export_loader_synthetic(tmp_path):
+    fake_export(tmp_path)
+    raw = bd.load_export_track(str(tmp_path / "tracks" / "a.npz"))
+    assert raw["fast"].shape == (4000, 14) and raw["slow"].shape == (400, 370) and raw["fast"].dtype == np.float16
+    assert raw["drops"] == [30.0, 50.0] and raw["fast_lags"] == [1] * 12 + [6, 6]
+    assert bd.load_export_track(str(tmp_path / "tracks" / "a.npz"), "short")["slow"].shape == (400, 114)
+    for variant, width in (("long", 370), ("short", 114), ("none", 1)):
+        train, stats = bd.prepare(bd.load_export_corpus(str(tmp_path), variant, "train"))
+        test, _ = bd.prepare(bd.load_export_corpus(str(tmp_path), variant, "test"), stats)
+        assert len(train) == 2 and len(test) == 1 and train[0]["slow"].shape == (400, width)
+        t = train[0]
+        assert t["fast"].dtype == np.float16 and t["music"].shape == (800, 9)  # features stay raw float16
+        if variant == "long":  # the cache holds the same rows as the single-track loader
+            assert np.array_equal(np.asarray(t["slow"]), raw["slow"])
+        f = bd.fast_of(t, 100, 300)
+        assert f.dtype == np.float32 and f.shape == (200, 14)
+        np.testing.assert_allclose(f, (np.asarray(raw["fast"][100:300], np.float32).clip(bd.EXPORT_FLOOR) - stats["fast_mean"]) / stats["fast_std"], atol=1e-5)
+        b = bd.sample_batch(train, 4, 200, np.random.default_rng(0))
+        body = Body(14, width, use_slow=variant != "none", fast_lags=t["fast_lags"])
+        assert body.unroll(b["fast"], b["slow"])["q"].shape == (4, 400, N_COORD)
+    named = bd.load_export_corpus(str(tmp_path), "long", names=["c"])
+    assert [t["name"] for t in named] == ["c"]
+
+
+def test_export_real_track_timing():
+    """One real export track: 5 Hz row t describes the pooled fast frames
+    [10 (t - 1), 10 t), i.e. only audio before t * 0.2 s -- one step earlier
+    than the frame 10 (t + 1) at which the controller first uses slow[t]."""
+    import os
+
+    root = "data/export"
+    if not os.path.isdir(os.path.join(root, "tracks")):
+        pytest.skip("corpus export not present")
+    name = bd.export_index(root)[0]["name"]
+    path = os.path.join(root, "tracks", name + ".npz")
+    raw = bd.load_export_track(path)
+    d = np.load(path)
+    T5 = len(raw["slow"])
+    assert raw["fast"].shape == (10 * T5, 14) and raw["slow"].shape[1] == 370
+    assert np.array_equal(raw["slow"][:, 108:114], d["long_pdrop"][:T5]) and np.array_equal(raw["slow"][:, 114:], d["long_hidden"][:T5])
+    pooled = np.asarray(raw["fast"][:, :8], np.float32).reshape(T5, 10, 8).mean(1)
+    np.testing.assert_allclose(d["d"][1:T5, :8], pooled[: T5 - 1], atol=0.02)
     tracks, _ = bd.prepare([raw])
-    assert tracks[0]["slow"].shape == (400, 370) and tracks[0]["music"].shape == (800, 9)
-    b = bd.sample_batch(tracks, 4, 200, np.random.default_rng(0))
-    out = Body(14, 370).unroll(b["fast"], b["slow"])
-    assert out["q"].shape == (4, 400, N_COORD)
+    assert np.isfinite(bd.fast_of(tracks[0])).all() and np.isfinite(bd.slow_of(tracks[0])).all()
+
+
+def test_per_column_lags():
+    """Acoustic columns 1 frame late, LM columns 6: perturbing one column at
+    frame T first moves q at T + its lag; streaming agrees with the batch."""
+    lags = [1] * 10 + [6, 6]
+    torch.manual_seed(0)
+    body = Body(F, S, fast_lags=lags)
+    with torch.no_grad():
+        for p in body.parameters():
+            p.mul_(3.0)
+        fast, slow = inputs()
+        base = body.unroll(fast, slow)["q"]
+        for col, lag in ((0, 1), (11, 6)):
+            f2 = fast.clone()
+            f2[:, 93, col] += 1.0
+            q = body.unroll(f2, slow)["q"]
+            assert torch.equal(q[:, : 93 + lag], base[:, : 93 + lag]) and (q[:, 93 + lag] != base[:, 93 + lag]).any()
+    q, _, _ = rollout_stream(body, fast[0], slow[0])
+    np.testing.assert_allclose(q, base[0].numpy(), atol=1e-5)
+
+
+def test_accent_corr_prefers_aligned_movement():
+    from jammer.train_body import accent_corr
+
+    onset = torch.zeros(2, 200)
+    onset[:, 20::25] = 1.0
+    def v(shift):
+        x = torch.zeros(2, 200, N_COORD)
+        x[:, :, 0] = torch.roll(onset, shift, 1) * 3
+        return x
+    aligned, late = accent_corr(v(0), onset), accent_corr(v(5), onset)
+    assert aligned > 0.9 and late < 0.2
+    x = v(0).requires_grad_()
+    accent_corr(x, onset).backward()
+    assert torch.isfinite(x.grad).all()
+
+
+def test_forecast_tension(tmp_path):
+    from jammer.eval_body import forecast_tension, tension_scaling
+
+    fake_export(tmp_path)
+    s = tension_scaling(str(tmp_path))
+    assert 0 < s["lo"] < s["hi"] < 1
+    x = forecast_tension(str(tmp_path), "a", 4000)
+    assert x.shape == (4000,) and x.min() >= 0 and x.max() <= 1 and (x[:10] == 0).all()
+    assert (x[10:20] == x[10]).all()  # row 0 held over frames 10..19
 
 
 def test_e0_loader_and_end_to_end_step():
@@ -267,7 +357,7 @@ def test_e0_loader_and_end_to_end_step():
     if not paths:
         pytest.skip("local E0 signals not present")
     from jammer.eval_body import retrieval
-    from jammer.train_body import Heads, info_nce, reference_input, sync_loss
+    from jammer.train_body import Heads, accent_corr, info_nce, reference_input
 
     tracks, _ = bd.prepare([bd.load_track(paths[0])])
     t = tracks[0]
@@ -277,16 +367,16 @@ def test_e0_loader_and_end_to_end_step():
     out = body.unroll(b["fast"], b["slow"])
     zn, zx = heads.observe(out["q"][:, 200:], 0.1)
     loss, _ = info_nce(zx, heads.enc_next(b["next"]), heads.scales()[1], bd.near_mask(b["track"], b["t0"]))
-    l_sync, _, _ = sync_loss(heads, out["q"][:, 200:], out["v"][:, 200:], b["sync"], 0.1, bd.near_mask(b["track"], b["t0"]))
-    (loss + l_sync).backward()
+    (loss - accent_corr(out["v"][:, 200:], out["fast_in"][:, 200:, bd.FLUX_COL])).backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in body.parameters())
     cfg = dict(noise=0.1, next_target="delta", reference=None)
     r = retrieval(body, heads, tracks, cfg, mode="burnin", hop_s=20.0)
     assert 0 <= r["same"]["next_top1"] <= 1 and r["n"] > 5
     assert r["matched"]["next_n_cand"] <= 17 and r["matched"]["next_n_cand"] <= r["same"]["next_n_cand"]
+    assert r["all"]["next_n_cand"] == r["same"]["next_n_cand"]  # one track: the same candidates
     for kind, n_in in (("fast", 12), ("full", 84)):
         ref = Heads(n_in)
-        x = reference_input(b, kind)
+        x = reference_input(b, kind, [6] * 12)
         assert x.shape == (8, 100 if kind == "fast" else 200, n_in)
         assert ref.embed(x)[0].shape == (8, 64)
         assert retrieval(None, ref, tracks, {**cfg, "reference": kind}, hop_s=20.0)["n"] == r["n"]
@@ -368,34 +458,6 @@ def test_level_is_causal_and_bounded():
     assert a.shape == (6000,) and np.abs(a).max() <= 2
     assert np.array_equal(a[:4000], b[:4000]) and not np.allclose(a[4000:], b[4000:])
     assert a[3100:3500].mean() > 1.0 and abs(a[2000:3000].mean()) < 0.5
-
-
-def test_sync_inputs_and_shift_sensitivity():
-    """The batch's sync features are aligned so that the aligned slice ends
-    at the frame the controller receives; a motion that is a memoryless
-    function of that frame is matched at zero shift, not at a shifted one."""
-    from jammer.body import FAST_LAG
-    from jammer.train_body import SYNC_SHIFTS, Heads, sync_loss
-
-    tracks, _ = bd.prepare([fake_raw(9000, 0), fake_raw(9000, 1)])
-    b = bd.sample_batch(tracks, 8, 200, np.random.default_rng(0))
-    i, t0 = b["track"][0].item(), b["t0"][0].item()
-    m, c = bd.SYNC_MARGIN, bd.SYNC_CTX
-    assert b["sync"].shape == (8, bd.OBS + 2 * m + c, F) and b["level"].shape == (8, 400)
-    # conv output index m + t reads rows m + t .. m + t + c; the last is frame t0 + t - FAST_LAG
-    assert np.array_equal(b["sync"][0, m + c].numpy(), tracks[i]["fast"][t0 - FAST_LAG])
-    torch.manual_seed(0)
-    heads = Heads()
-    lagged = b["sync"][:, m + c : m + c + bd.OBS]  # what the controller receives during the window
-    q = torch.zeros(8, bd.OBS, N_COORD)
-    opt = torch.optim.Adam(heads.parameters(), lr=3e-3)
-    for _ in range(150):  # "velocity" is a fixed memoryless function of the current input frame
-        v = 5 * torch.cat([lagged, lagged[..., :4]], 2)
-        loss, acc, shift_acc = sync_loss(heads, q, v, b["sync"], 0.0)
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
-    assert shift_acc > 0.8 and len(SYNC_SHIFTS) == 16
 
 
 def test_sync_metrics_recover_lag_and_beat():

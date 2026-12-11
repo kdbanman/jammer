@@ -11,12 +11,14 @@ integrator and fixed bounds.
 
 Timing conventions (frame t is audio time t / 50 s):
 
-- `fast[t]` is used by the controller at frame t + FAST_LAG (120 ms late).
+- column c of `fast[t]` is used by the controller at frame t + fast_lags[c]
+  (default FAST_LAG = 6 frames, 120 ms, for every column; the export data
+  passes 1 frame for acoustic columns and 6 for the LM columns).
 - `slow[j]` summarises audio up to the end of 5 Hz step j (frames
   < 10 (j + 1)) and is used during step j + 1, i.e. frames
   10 (j + 1) .. 10 (j + 2) - 1 (one step late, zero-order hold).
 - `q[t]` is the body state after the update of frame t; it depends on
-  fast[<= t - FAST_LAG] and slow[<= t // 10 - 1] only.
+  fast[<= t - lag] and slow[<= t // 10 - 1] only.
 """
 
 import math
@@ -59,9 +61,11 @@ class Body(nn.Module):
     this way the two bodies differ only in what they are told.
     """
 
-    def __init__(self, n_fast, n_slow, use_slow=True, hidden_fast=128, hidden_slow=64):
+    def __init__(self, n_fast, n_slow, use_slow=True, fast_lags=None, hidden_fast=128, hidden_slow=64):
         super().__init__()
         self.n_fast, self.n_slow, self.use_slow = n_fast, n_slow, use_slow
+        self.fast_lags = [FAST_LAG] * n_fast if fast_lags is None else [int(x) for x in fast_lags]
+        assert len(self.fast_lags) == n_fast and min(self.fast_lags) >= 1
         self.slow_cell = nn.GRUCell(n_slow if use_slow else n_fast, hidden_slow)
         self.fast_cell = nn.GRUCell(n_fast + hidden_slow + 2 * N_COORD, hidden_fast)
         self.u_head = nn.Linear(hidden_fast, N_COORD)
@@ -117,7 +121,7 @@ class Body(nn.Module):
         what the controller sees: fast_in[B,L,F], slow_in[B,ceil(L/10),.]."""
         B, L, F = fast.shape
         n5 = -(-L // SLOW_EVERY)
-        fast_in = torch.cat([fast.new_zeros(B, FAST_LAG, F), fast[:, : max(L - FAST_LAG, 0)]], 1)[:, :L]
+        fast_in = lag_fast(fast, self.fast_lags)
         if self.use_slow:
             src = slow[:, :n5]
         else:
@@ -129,7 +133,8 @@ class Body(nn.Module):
 
     def unroll(self, fast, slow=None):
         """From rest. Returns dict of [B,L,.] tensors: q, v, u, stiff (the
-        stiffness coordinates in [0,1]) and damp (same for damping)."""
+        stiffness coordinates in [0,1]), damp (same for damping) and fast_in
+        (the lagged fast features the controller received)."""
         fast_in, slow_in = self.lagged_inputs(fast, slow)
         st = self.init_state(fast.shape[0])
         out = {k: [] for k in ("q", "v", "u", "kc")}
@@ -142,9 +147,22 @@ class Body(nn.Module):
             out["u"].append(u)
             out["kc"].append(st["kc"])
         out = {k: torch.stack(v, 1) for k, v in out.items()}
+        out["fast_in"] = fast_in
         kc = out.pop("kc")
         out["stiff"], out["damp"] = kc[..., :N_COORD], kc[..., N_COORD:]
         return out
+
+
+def lag_fast(fast, lags):
+    """fast[B, L, F] -> what is available at each frame: column c delayed by
+    lags[c] frames, zeros before the start."""
+    out = torch.zeros_like(fast)
+    L = fast.shape[1]
+    for lag in set(lags):
+        cols = [c for c, x in enumerate(lags) if x == lag]
+        if lag < L:
+            out[:, lag:, cols] = fast[:, : L - lag, cols]
+    return out
 
 
 class BodyStream:
@@ -161,7 +179,9 @@ class BodyStream:
         self.body = body
         self.st = body.init_state(1)
         self.t = 0
-        self.fast_buf = [torch.zeros(body.n_fast) for _ in range(FAST_LAG)]
+        lags = torch.tensor(body.fast_lags)
+        self.hist = torch.zeros(int(lags.max()) + 1, body.n_fast)  # last row = current frame
+        self.rows = len(self.hist) - 1 - lags
         self.pending_slow = None  # completed during the current 5 Hz step
         self.block = []  # lagged fast frames of the current 5 Hz step (reactive body)
 
@@ -171,8 +191,8 @@ class BodyStream:
         vector whose 5 Hz step ends with frame t (pass it on frames with
         t % 10 == 9), else None. Returns q[16] and a dict of scalars."""
         b = self.body
-        self.fast_buf.append(torch.as_tensor(fast_t, dtype=torch.float32))
-        fast_in = self.fast_buf.pop(0)
+        self.hist = torch.cat([self.hist[1:], torch.as_tensor(fast_t, dtype=torch.float32)[None]])
+        fast_in = self.hist[self.rows, torch.arange(b.n_fast)]
         if self.t % SLOW_EVERY == 0:
             if b.use_slow:
                 x = self.pending_slow if self.pending_slow is not None else torch.zeros(b.n_slow)
