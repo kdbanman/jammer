@@ -128,13 +128,15 @@ def main():
     ap.add_argument("--minutes", type=float, default=0, help="stop after this much wall time (0 = no limit)")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--noise", type=float, default=0.1, help="observer noise sigma on q")
-    ap.add_argument("--effort", type=float, default=0.1, help="weight of mean u^2")
+    ap.add_argument("--noise", type=float, default=0.25, help="observer noise sigma on q")
+    ap.add_argument("--effort", type=float, default=0.03, help="weight of mean u^2")
     ap.add_argument("--w-now", type=float, default=1.0)
     ap.add_argument("--w-next", type=float, default=1.0)
     ap.add_argument("--no-slow", action="store_true", help="reactive body: no slow features")
     ap.add_argument("--shuffle-slow", action="store_true", help="slow features from another track/time")
-    ap.add_argument("--threads", type=int, default=4)
+    # the per-frame tensors are tiny: more intra-op threads only add overhead
+    # (measured), so parallelism is better spent on concurrent runs
+    ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--eval-every", type=int, default=250)
@@ -157,6 +159,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     log = open(log_path, "w")
     t_start = t_last = time.time()
+    step_last = 0
 
     for step in range(1, args.steps + 1):
         burn = int(rng.integers(15, 26)) * 10  # 3-5 s, on the 0.2 s grid
@@ -181,7 +184,7 @@ def main():
                 rec = dict(
                     step=step,
                     minutes=round((time.time() - t_start) / 60, 2),
-                    steps_per_s=round(args.log_every / (time.time() - t_last), 2),
+                    steps_per_s=round((step - step_last) / (time.time() - t_last), 2),
                     loss=loss.item(),
                     nce_now=l_now.item(),
                     nce_next=l_next.item(),
@@ -198,7 +201,6 @@ def main():
                     scale_now=s_now.item(),
                     scale_next=s_next.item(),
                 )
-            t_last = time.time()
             if test and (step % args.eval_every == 0 or done):
                 from .eval_body import retrieval
 
@@ -206,6 +208,7 @@ def main():
                 rec.update({f"test_{k}": v for k, v in r["same"].items()})
                 body.train(), heads.train()
                 save(ckpt_path, body, heads, args, stats, step)
+            t_last, step_last = time.time(), step  # evaluation time is not counted
             log.write(json.dumps(rec) + "\n")
             log.flush()
             print(json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in rec.items()}), flush=True)

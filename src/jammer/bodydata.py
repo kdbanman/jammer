@@ -235,8 +235,7 @@ def sample_batch(tracks, batch, burn, rng, shuffle_slow=False):
     picks = sample_picks(tracks, batch, rng)
     slow_picks = None
     if shuffle_slow:  # slow features from an unrelated track / time
-        slow_picks = []
-        for _ in picks:
-            i = rng.choice([j for j, t in enumerate(tracks) if n_starts(t) > 0])
-            slow_picks.append((int(i), int(BURN_MAX + SLOW_EVERY * rng.integers(n_starts(tracks[i])))))
+        ns = np.array([n_starts(t) for t in tracks])
+        ok = np.flatnonzero(ns > 0)
+        slow_picks = [(int(i), int(BURN_MAX + SLOW_EVERY * rng.integers(ns[i]))) for i in rng.choice(ok, len(picks))]
     return collate(tracks, picks, burn, slow_picks)

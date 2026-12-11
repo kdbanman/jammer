@@ -18,6 +18,11 @@ checkpoint. Drop times are non-causal labels used for analysis only.
 
 rollout: trajectory files for the renderer, produced with streaming
 inference.
+
+    python -m jammer.eval_body plot out/e3/traj/a.npz --at 54.6 -o out/e3/a_q.png
+
+plot: the 16 coordinates of a trajectory file around a time (a quick check
+that the motion is neither flat, saturated nor jitter).
 """
 
 import argparse
@@ -231,9 +236,41 @@ def cmd_rollout(args):
         print(f"wrote {path}  q{q.shape} |q| max {np.abs(q).max():.2f} std {q.std(0).mean():.2f}")
 
 
+def cmd_plot(args):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    d = np.load(args.ckpt)
+    q, fps = d["q"], float(d["fps"])
+    a, b = int(max(args.at - 20, 0) * fps), int(min(args.at + 10, len(q) / fps) * fps)
+    t = np.arange(a, b) / fps
+    fig, axes = plt.subplots(2, 1, figsize=(11, 9), sharex=True, height_ratios=[5, 1])
+    for i in range(q.shape[1]):
+        axes[0].axhline(-2 * i, color="0.85", lw=0.5)
+        axes[0].plot(t, q[a:b, i] - 2 * i, lw=0.7, color=COLORS[i % 4])
+    axes[0].set_yticks([-2 * i for i in range(q.shape[1])], [f"q{i}" for i in range(q.shape[1])])
+    axes[0].set_title(f"{d['name']}: coordinates (grid spacing = 2 units) around t = {args.at:.1f} s", fontsize=9)
+    for k, col in zip(("aux_tension", "aux_effort"), COLORS):
+        axes[1].plot(t, d[k][a:b], lw=0.8, color=col, label=k[4:])
+    axes[1].legend(frameon=False, fontsize=8, ncol=2)
+    axes[1].set_xlabel("time (s)")
+    for ax in axes:
+        ax.axvline(args.at, color="k", lw=0.8, ls=":")
+        ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(args.out, dpi=110)
+    print("wrote", args.out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("plot")
+    p.add_argument("ckpt", metavar="traj", help="trajectory npz")
+    p.add_argument("--at", type=float, required=True, help="time in s (e.g. a drop)")
+    p.add_argument("-o", "--out", default="out/e3/q.png")
     for name in ("retrieval", "drops", "rollout"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="data/signals/*.npz")
@@ -245,7 +282,7 @@ def main():
             p.add_argument("ckpt")
             p.add_argument("-o", "--out", default="out/e3/traj" if name == "rollout" else None)
     args = ap.parse_args()
-    {"retrieval": cmd_retrieval, "drops": cmd_drops, "rollout": cmd_rollout}[args.cmd](args)
+    {"retrieval": cmd_retrieval, "drops": cmd_drops, "rollout": cmd_rollout, "plot": cmd_plot}[args.cmd](args)
 
 
 if __name__ == "__main__":
