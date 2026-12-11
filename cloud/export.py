@@ -1,0 +1,182 @@
+"""Stage 4: per-track exports, shards and manifest under export/ on the volume.
+
+    modal run cloud/export.py                      # picks the best long run by val loss
+    modal deploy cloud/export.py                   # file endpoint (needs secret jammer-export-token: TOKEN=...)
+
+Layout of export/: README.md, index.json, manifest.json, models/, tracks/<name>.npz,
+audio/<name>.mp3 (test + case splits only), shards/*.tar (<= 500 MB each)."""
+
+import json
+import os
+
+import modal
+
+app = modal.App("jammer-export")
+vol = modal.Volume.from_name("jammer-data")
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("torch==2.5.1", "numpy", "scipy", "librosa")
+    .add_local_dir("src/jammer", "/root/jammer")
+)
+web_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]>=0.115", "starlette>=0.40")
+X = "/data/export"
+SHARD = 500 * 1000 * 1000
+
+README = """# jammer E1/E2 export
+
+All per-track arrays are 5 Hz and indexed by *forecast step* t, whose time is
+(t + 1) * 0.2 s. Everything not named label_* is causal under the project's
+availability rule: row t depends only on audio before t * 0.2 s (features of
+pooled steps <= t - 1), so it may be shown at time (t + 1) * 0.2 s.
+
+tracks/<name>.npz
+  d[T, 9]             descriptor (8 coarse log-mel bands low->high, flux), z-scored with
+                      train statistics; row t describes audio in [(t-1)/5, t/5) s
+  rms_db[T]           same alignment, dB
+  nll[T], entropy[T]  MusicGen-small totals over 4 codebooks (nats/frame), same alignment
+  long_mu, long_logvar[T, 6, 9]   forecast of the change of d (mean over the window minus
+                      mean of the last 2 s available) for windows (0,1],(1,2],(2,4],(4,8],
+                      (8,16],(16,32] s ahead; float16
+  long_pdrop[T, 6]    P(a drop onset falls in the window)
+  long_hidden[T, 256] final-layer state of the long model; float16
+  short_mu, short_logvar, short_pdrop   the same from A-short
+  label_drops[n]      drop onset times in s (NON-CAUSAL detector)
+  label_build[T]      causal acoustic build detector, aligned like d (analysis label)
+  label_repeat_pairs[n, 5]  (start1_s, start2_s, span_s, similarity, continuation_similarity);
+                      NON-CAUSAL
+index.json   one entry per track: name, split, jamendo_id, artist, title, licence, duration, steps
+models/      checkpoints (state dicts for jammer.forecast.build(name, 71)) and stats.npz
+audio/       MP3s of the test and case splits (case tracks are CC BY-NC-ND: private use only)
+shards/      tar files of tracks/ and audio/, listed with sha256 in manifest.json
+"""
+
+
+def sha256(path):
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(1 << 20):
+            h.update(b)
+    return h.hexdigest()
+
+
+def best_run(models):
+    runs = [json.load(open(f"/data/runs/{d}/log.json")) for d in sorted(os.listdir("/data/runs"))
+            if d.rsplit("_s", 1)[0] in models and d.rsplit("_s", 1)[1] in ("0", "1", "2") and os.path.exists(f"/data/runs/{d}/log.json")]
+    r = min(runs, key=lambda r: r["best_val"])
+    return r["model"], r["seed"], r["best_val"]
+
+
+@app.function(image=image, volumes={"/data": vol}, gpu="T4", cpu=4, memory=40960, timeout=3 * 3600)
+def export_remote(long_model=""):
+    import shutil
+    import tarfile
+
+    import numpy as np
+    import torch
+    from jammer import forecast as F
+    from jammer.pack import load_tracks
+    from jammer.pooled import shift
+
+    long_name, long_seed, _ = best_run([long_model] if long_model else ["A-long", "L-long"])
+    _, short_seed, _ = best_run(["A-short"])
+    shutil.rmtree(X, ignore_errors=True)
+    for d in ("tracks/case", "audio/case", "models", "shards"):
+        os.makedirs(f"{X}/{d}", exist_ok=True)
+    tracks = load_tracks("/data/pack", F.MODELS[long_name][1])
+    n_ac = tracks[0]["x"]["ac"].shape[1]
+    models = {}
+    for key, name, seed in (("long", long_name, long_seed), ("short", "A-short", short_seed)):
+        m = F.build(name, n_ac).cuda().eval()
+        m.load_state_dict(torch.load(f"/data/runs/{name}_s{seed}/ckpt.pt"))
+        models[key] = m
+        shutil.copy(f"/data/runs/{name}_s{seed}/ckpt.pt", f"{X}/models/{name}_s{seed}.pt")
+    shutil.copy("/data/pack/stats.npz", f"{X}/models/stats.npz")
+    json.dump({"long": f"{long_name}_s{long_seed}", "short": f"A-short_s{short_seed}", "n_ac": n_ac,
+               "windows": F.WINDOWS, "build": "jammer.forecast.build(name, n_ac)"}, open(f"{X}/models/models.json", "w"))
+    corpus = {str(x["id"]): x for x in json.load(open("/data/corpus.json"))["tracks"]}
+    index = []
+    for t in tracks:
+        name = t["name"]
+        raw = np.load(f"/data/feat5/{name}.npz")
+        lab = np.load(f"/data/labels/{name}.npz")
+        out = {"d": shift(t["dz"]), "rms_db": shift(raw["rms_db"]), "nll": shift(raw["nll"].sum(1)),
+               "entropy": shift(raw["entropy"].sum(1)), "label_drops": lab["drops"],
+               "label_build": shift(lab["build"]), "label_repeat_pairs": lab["pairs"]}
+        for key, m in models.items():
+            x = {k: torch.from_numpy(v)[None].cuda() for k, v in t["x"].items() if k == "ac" or m.lm}
+            with torch.autocast("cuda", dtype=torch.float16, enabled=key == "long"):
+                mu, logvar, logit, z = F.predict(m, x)
+            out[f"{key}_mu"] = mu[0].float().cpu().numpy().astype(np.float16)
+            out[f"{key}_logvar"] = logvar[0].float().cpu().numpy().astype(np.float16)
+            out[f"{key}_pdrop"] = torch.sigmoid(logit[0].float()).cpu().numpy().astype(np.float16)
+            if key == "long":
+                out["long_hidden"] = z[0].float().cpu().numpy().astype(np.float16)
+        np.savez(f"{X}/tracks/{name}.npz", **out)
+        c = corpus.get(name, {})
+        index.append({"name": name, "split": t["split"], "jamendo_id": c.get("id"), "artist": c.get("artist", ""),
+                      "title": c.get("title", ""), "licence": c.get("licence", "CC BY-NC-ND (see docs/e0-tracks.md)"),
+                      "duration": t["n"] / 5, "steps": t["n"], "drops": len(t["drops"])})
+        if t["split"] in ("test", "case"):
+            shutil.copy(f"/data/audio/{name}.mp3", f"{X}/audio/{name}.mp3")
+    json.dump(index, open(f"{X}/index.json", "w"))
+    open(f"{X}/README.md", "w").write(README)
+
+    shards = []
+    for kind in ("tracks", "audio"):
+        files = sorted(os.path.join(r, f) for r, _, fs in os.walk(f"{X}/{kind}") for f in fs)
+        group, size, k = [], 0, 0
+        for f in files + [None]:
+            if f is None or (group and size + os.path.getsize(f) > SHARD - (1 << 20)):
+                path = f"{X}/shards/{kind}-{k:03d}.tar"
+                with tarfile.open(path, "w") as tar:
+                    for g in group:
+                        tar.add(g, arcname=os.path.relpath(g, X))
+                shards.append({"path": os.path.relpath(path, X), "files": len(group)})
+                group, size, k = [], 0, k + 1
+            if f:
+                group.append(f)
+                size += os.path.getsize(f)
+    listed = shards + [{"path": p} for p in ["index.json", "README.md"] + sorted("models/" + f for f in os.listdir(f"{X}/models"))]
+    for e in listed:
+        e["bytes"] = os.path.getsize(f"{X}/{e['path']}")
+        e["sha256"] = sha256(f"{X}/{e['path']}")
+    manifest = {"long_model": f"{long_name}_s{long_seed}", "short_model": f"A-short_s{short_seed}",
+                "tracks": len(index), "files": listed}
+    json.dump(manifest, open(f"{X}/manifest.json", "w"), indent=1)
+    vol.commit()
+    return manifest
+
+
+@app.function(image=web_image, volumes={"/data": vol}, secrets=[modal.Secret.from_name("jammer-export-token")],
+              scaledown_window=120, max_containers=2, timeout=600)
+@modal.asgi_app()
+def files():
+    """GET /<path under export/> with ?token=... or header x-token. Range requests supported."""
+    import hmac
+
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import FileResponse
+
+    api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @api.get("/{path:path}")
+    def get(path: str, request: Request):
+        tok = request.query_params.get("token") or request.headers.get("x-token") or ""
+        if not hmac.compare_digest(tok, os.environ["TOKEN"]):
+            raise HTTPException(403)
+        full = os.path.realpath(os.path.join(X, path or "manifest.json"))
+        if not full.startswith(X + "/") or not os.path.isfile(full):
+            raise HTTPException(404)
+        return FileResponse(full)
+
+    return api
+
+
+@app.local_entrypoint()
+def main(long_model: str = ""):
+    m = export_remote.remote(long_model)
+    os.makedirs("out/e1e2", exist_ok=True)
+    json.dump(m, open("out/e1e2/manifest.json", "w"), indent=1)
+    print(json.dumps(m, indent=1)[:3000])
