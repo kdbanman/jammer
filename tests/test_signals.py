@@ -84,12 +84,13 @@ def test_matches_generation(model):
     finally:
         model.audio_encoder.decode = real_decode
     codes = g.reshape(K, -1)
-    nll, ent, _ = S.score_window(model, codes, [12])
-    # argmax == generated token  <=>  nll == -log max p
     n = codes.shape[1] - K  # the last frames lack their conditioning tokens
-    print(f"\ngreedy self-generation: {codes.shape[1]} frames, mean nll/codebook {nll[:n].mean(0).numpy().round(3)}")
-    assert float(nll[:n].max()) < np.log(2), "generated token is not the mode"
-    assert float(nll[:n].mean()) < 0.2
+    logp, _ = S.window_logp(model, codes)
+    agree = (logp.argmax(-1) == codes.T)[:n].float().mean(0)
+    nll = S.score_window(model, codes, [12])[0][:n].mean(0)
+    print(f"\ngreedy self-generation: {n} frames, argmax agreement per codebook {agree.numpy()}, "
+          f"mean nll {nll.numpy().round(3)}")
+    assert bool((agree == 1).all())
 
 
 def test_surprise_ordering(model, music):

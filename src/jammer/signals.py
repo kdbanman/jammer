@@ -66,11 +66,10 @@ def encode(model, audio, chunk=1500, left=250, right=ENC_LOOKAHEAD):
 
 
 @torch.inference_mode()
-def score_window(model, codes, layers):
-    """Teacher-force one window of codes[K, n].
-
-    Returns logp-derived nll[n, K], entropy[n, K] and hidden[n, len(layers), D]
-    for frames whose prediction uses only real tokens of this window."""
+def window_logp(model, codes, layers=()):
+    """Teacher-force one window of codes[K, n]. Returns logp[n, K, V], the
+    model's log-distribution for every codebook of every frame, and
+    hidden[n, len(layers), D]."""
     dec = model.decoder
     K, n = codes.shape
     pad = dec.config.pad_token_id
@@ -83,21 +82,24 @@ def score_window(model, codes, layers):
         inp[k, k + 1 : min(k + 1 + n, S)] = codes[k, : S - k - 1]
     # Null conditioning, as in the model's own unconditional generation path:
     # a single zero encoder state that is masked out.
-    D = dec.config.hidden_size
     o = dec(
         input_ids=inp,
-        encoder_hidden_states=torch.zeros(1, 1, D),
+        encoder_hidden_states=torch.zeros(1, 1, dec.config.hidden_size),
         encoder_attention_mask=torch.zeros(1, 1, dtype=torch.long),
         output_hidden_states=True,
     )
     logp = torch.log_softmax(o.logits.double(), dim=-1)  # [K, S, V] for batch 1
-    nll = torch.empty(n, K, dtype=torch.float64)
-    ent = torch.empty(n, K, dtype=torch.float64)
-    for k in range(K):
-        lp = logp[k, k : k + n]  # row i <-> frame i
-        nll[:, k] = -lp.gather(1, codes[k, :, None])[:, 0]
-        ent[:, k] = -(lp.exp() * lp).sum(-1)
-    hid = torch.stack([o.hidden_states[l][0, :n] for l in layers], dim=1)
+    logp = torch.stack([logp[k, k : k + n] for k in range(K)], dim=1)
+    hid = torch.stack([o.hidden_states[l][0, :n] for l in layers], dim=1) if len(layers) else None
+    return logp, hid
+
+
+def score_window(model, codes, layers):
+    """nll[n, K], entropy[n, K] (nats) and hidden[n, len(layers), D] for one
+    window of codes[K, n]."""
+    logp, hid = window_logp(model, codes, layers)
+    nll = -logp.gather(2, codes.T[:, :, None])[:, :, 0]
+    ent = -(logp.exp() * logp).sum(-1)
     return nll.float(), ent.float(), hid
 
 
