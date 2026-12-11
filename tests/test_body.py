@@ -476,3 +476,35 @@ def test_sync_metrics_recover_lag_and_beat():
     assert abs(r["lag_s"] - 0.2) < 0.03 and r["xcorr_peak"] > 0.8
     assert abs(r["bpm"] - 120) < 3 and r["beat_share"] > 0.1  # a pulse train spreads over all harmonics
     assert abs(r["drop_energy_ratio"] - 4) < 0.5 and r["loud_corr"] > 0.9
+
+
+@pytest.mark.parametrize("use_slow", [True, False])
+def test_warmup_matches_plain_unroll_and_carries_no_gradient(use_slow):
+    body = make(use_slow)
+    fast, slow = inputs(B=2, L=300)
+    with torch.no_grad():
+        plain = body.unroll(fast, slow)
+    fast.requires_grad_()
+    out = body.unroll(fast, slow, warm=120)
+    assert out["q"].shape[1] == 180 and out["fast_in"].shape[1] == 180
+    np.testing.assert_allclose(out["q"].detach().numpy(), plain["q"][:, 120:].numpy(), atol=1e-6)
+    out["q"].sum().backward()
+    assert fast.grad[:, 120:].abs().sum() > 0 and fast.grad[:, :100].abs().sum() == 0
+    # a sequence zero-padded at the front equals the unpadded one started from rest
+    pad = 50
+    fp = torch.cat([torch.zeros(1, pad, F), fast[:1].detach()], 1)
+    sp = torch.cat([torch.zeros(1, pad // 10, S), slow[:1]], 1)
+    with torch.no_grad():
+        padded = body.unroll(fp, sp, warm=100, start=torch.tensor([pad]))
+    np.testing.assert_allclose(padded["q"].numpy(), plain["q"][:1, 50:].numpy(), atol=1e-6)
+
+
+def test_warm_batches_pad_before_track_start():
+    tracks, _ = bd.prepare([fake_raw(9000, 0), fake_raw(9000, 1)])
+    b = bd.sample_batch(tracks, 8, 200, np.random.default_rng(0), warm=3000)
+    assert b["fast"].shape == (8, 3400, F) and b["slow"].shape == (8, 340, 6 * F) and b["level"].shape == (8, 400)
+    for k in range(8):
+        i, t0, s = b["track"][k].item(), b["t0"][k].item(), b["start"][k].item()
+        assert s == max(3200 - t0, 0) and (b["fast"][k, :s] == 0).all()
+        assert np.array_equal(b["fast"][k, s:].numpy(), tracks[i]["fast"][max(t0 - 3200, 0) : t0 + 200])
+    assert (b["start"] > 0).any()

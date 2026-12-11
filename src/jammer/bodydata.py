@@ -378,20 +378,31 @@ def n_starts(track):
 
 
 def window(track, t0, burn):
-    """Controller inputs for a sequence of `burn` frames of burn-in followed
-    by the observed window starting at frame t0 (both multiples of 10)."""
-    a = t0 - burn
-    return fast_of(track, a, t0 + OBS), slow_of(track, a // SLOW_EVERY, (t0 + OBS) // SLOW_EVERY)
+    """Controller inputs for a sequence of `burn` frames of lead-in followed
+    by the observed window starting at frame t0 (both multiples of 10). If
+    the lead-in reaches before the track's start it is zero-padded there."""
+    a = max(t0 - burn, 0)
+    fast, slow = fast_of(track, a, t0 + OBS), slow_of(track, a // SLOW_EVERY, (t0 + OBS) // SLOW_EVERY)
+    pad = burn - (t0 - a)
+    if pad:
+        fast = np.concatenate([np.zeros((pad, fast.shape[1]), np.float32), fast])
+        slow = np.concatenate([np.zeros((pad // SLOW_EVERY, slow.shape[1]), np.float32), slow])
+    return fast, slow
 
 
-def collate(tracks, picks, burn, slow_picks=None, delta=True):
+def collate(tracks, picks, burn, slow_picks=None, delta=True, warm=0):
     """picks: list of (track index, t0). slow_picks: where to take the slow
-    features from instead (the shuffled-slow control)."""
+    features from instead (the shuffled-slow control). warm: extra frames of
+    warm-up before the burn-in (fast / slow then span warm + burn + 4 s);
+    `start` is the frame of each sequence at which its track begins (0
+    unless the warm-up reaches before the track's start)."""
     slow_picks = slow_picks or picks
     f = lambda xs: torch.from_numpy(np.stack(xs))
     return dict(
-        fast=f([window(tracks[i], t0, burn)[0] for i, t0 in picks]),
-        slow=f([window(tracks[i], t0, burn)[1] for i, t0 in slow_picks]),
+        fast=f([window(tracks[i], t0, burn + warm)[0] for i, t0 in picks]),
+        slow=f([window(tracks[i], t0, burn + warm)[1] for i, t0 in slow_picks]),
+        start=torch.tensor([max(burn + warm - t0, 0) for _, t0 in picks]),
+        warm=warm,
         now=f([music_now(tracks[i], t0) for i, t0 in picks]),
         next=f([music_next(tracks[i], t0, delta) for i, t0 in picks]),
         level=f([tracks[i]["level"][t0 - burn : t0 + OBS] for i, t0 in picks]),
@@ -461,7 +472,7 @@ def near_mask(track, t0):
     return same & near & ~torch.eye(len(track), dtype=torch.bool)
 
 
-def sample_batch(tracks, batch, burn, rng, shuffle_slow=False, delta=True, match_frac=0.5, match_group=4):
+def sample_batch(tracks, batch, burn, rng, shuffle_slow=False, delta=True, match_frac=0.5, match_group=4, warm=0):
     """match_frac of the batch is present-matched groups (see
     sample_matched); the rest is half one track, half other tracks."""
     picks = sample_matched(tracks, int(round(match_frac * batch)), match_group, rng) if match_frac > 0 else []
@@ -471,4 +482,4 @@ def sample_batch(tracks, batch, burn, rng, shuffle_slow=False, delta=True, match
         ns = np.array([n_starts(t) for t in tracks])
         ok = np.flatnonzero(ns > 0)
         slow_picks = [(int(i), int(BURN_MAX + SLOW_EVERY * rng.integers(ns[i]))) for i in rng.choice(ok, len(picks))]
-    return collate(tracks, picks, burn, slow_picks, delta)
+    return collate(tracks, picks, burn, slow_picks, delta, warm)

@@ -131,23 +131,35 @@ class Body(nn.Module):
         slow_in = torch.cat([src.new_zeros(B, 1, src.shape[2]), src[:, : n5 - 1]], 1)
         return fast_in, slow_in
 
-    def unroll(self, fast, slow=None):
-        """From rest. Returns dict of [B,L,.] tensors: q, v, u, stiff (the
+    def unroll(self, fast, slow=None, warm=0, start=None):
+        """From rest. warm: the first `warm` frames are a warm-up run without
+        gradient and not returned (outputs cover frames >= warm). start[B]
+        (<= warm): sample i is held at rest until its frame start[i], for
+        sequences zero-padded at the front because the track begins there.
+ Returns dict of [B,L,.] tensors: q, v, u, stiff (the
         stiffness coordinates in [0,1]), damp (same for damping) and fast_in
         (the lagged fast features the controller received)."""
         fast_in, slow_in = self.lagged_inputs(fast, slow)
-        st = self.init_state(fast.shape[0])
+        st = rest = self.init_state(fast.shape[0])
+        hold = int(start.max()) if start is not None else 0
         out = {k: [] for k in ("q", "v", "u", "kc")}
+        grad = torch.is_grad_enabled()
         for t in range(fast.shape[1]):
-            if t % SLOW_EVERY == 0:
-                st = self.slow_step(st, slow_in[:, t // SLOW_EVERY])
-            st, u = self.fast_step(st, fast_in[:, t])
+            with torch.set_grad_enabled(grad and t >= warm):
+                if t % SLOW_EVERY == 0:
+                    st = self.slow_step(st, slow_in[:, t // SLOW_EVERY])
+                st, u = self.fast_step(st, fast_in[:, t])
+                if t < hold:  # not started yet: back to rest
+                    keep = (t < start)[:, None]
+                    st = {k: torch.where(keep, rest[k], v) for k, v in st.items()}
+            if t < warm:
+                continue
             out["q"].append(st["q"])
             out["v"].append(st["v"])
             out["u"].append(u)
             out["kc"].append(st["kc"])
         out = {k: torch.stack(v, 1) for k, v in out.items()}
-        out["fast_in"] = fast_in
+        out["fast_in"] = fast_in[:, warm:]
         kc = out.pop("kc")
         out["stiff"], out["damp"] = kc[..., :N_COORD], kc[..., N_COORD:]
         return out

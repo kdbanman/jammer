@@ -1,8 +1,11 @@
 """python -m jammer.train_body --name full --test blokone_the_storm [--no-slow]
 
 Trains the body controller (docs/e3-body.md). Each sequence is a burn-in
-from rest (about 4 s, length randomised per batch) followed by a 4 s observed
-window. An observer sees only the body coordinates q of the observed window
+(about 4 s, length randomised per batch) followed by a 4 s observed window.
+The burn-in starts from rest in a quarter of the batches; in the others it
+starts from the state reached by a warm-up rollout without gradient over
+the preceding 0-60 s of the track (--warm-max, --rest-frac), so that the
+body is trained in the states a whole-track rollout visits. An observer sees only the body coordinates q of the observed window
 at 25 Hz plus Gaussian noise -- never u, the features or velocities -- and
 must pick out, among the batch, the music of the same 4 s ("now") and of the
 following 8 s ("next"). By default the observer is blind to static pose
@@ -202,7 +205,10 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--noise", type=float, default=0.25, help="observer noise sigma on q")
-    ap.add_argument("--effort", type=float, default=0.05, help="weight of mean u^2")
+    ap.add_argument("--effort", type=float, default=0.08, help="weight of mean u^2")
+    ap.add_argument("--warm-max", type=float, default=60.0, help="longest no-gradient warm-up rollout, s; 0 = always from rest")
+    ap.add_argument("--rest-frac", type=float, default=0.25, help="fraction of batches that start from rest")
+    ap.add_argument("--ckpt-minutes", type=float, default=15.0, help="also checkpoint this often (and keep a _latest copy)")
     ap.add_argument("--effort-alpha", type=float, default=0.7, help="effort price = effort * exp(-alpha * level); 0 = flat")
     ap.add_argument("--w-accent", type=float, default=1.0, help="weight of the accent correlation term; 0 = off")
     ap.add_argument("--w-now", type=float, default=1.0)
@@ -246,16 +252,19 @@ def main():
     ckpt_path = os.path.join(args.out, "ckpt", f"{args.name}.pt")
     os.makedirs(args.out, exist_ok=True)
     log = open(log_path, "w")
-    t_start = t_last = time.time()
+    t_start = t_last = t_ckpt = time.time()
     step_last = 0
 
     for step in range(1, args.steps + 1):
         burn = 200 if args.reference else int(rng.integers(15, 26)) * 10  # 3-5 s, on the 0.2 s grid
+        warm = 0
+        if body and args.warm_max > 0 and rng.random() >= args.rest_frac:
+            warm = int(rng.integers(0, int(args.warm_max * 5) + 1)) * 10
         b = bd.sample_batch(
-            train, args.batch, burn, rng, args.shuffle_slow, args.next_target == "delta", args.match_frac, args.match_group
+            train, args.batch, burn, rng, args.shuffle_slow, args.next_target == "delta", args.match_frac, args.match_group, warm
         )
         if body:
-            out = body.unroll(b["fast"], b["slow"])
+            out = body.unroll(b["fast"], b["slow"], warm=warm, start=b["start"])
             q_obs = out["q"][:, burn:]
             zm_now, zm_next = heads.observe(q_obs, args.noise)
             effort = (out["u"] ** 2).mean()
@@ -321,9 +330,14 @@ def main():
             log.write(json.dumps(rec) + "\n")
             log.flush()
             print(json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in rec.items()}), flush=True)
+        if time.time() - t_ckpt > 60 * args.ckpt_minutes:
+            t_ckpt = time.time()
+            save(ckpt_path, body, heads, args, stats, step, dims)
+            save(ckpt_path[:-3] + "_latest.pt", body, heads, args, stats, step, dims)
         if done:
             break
     save(ckpt_path, body, heads, args, stats, step, dims)
+    save(ckpt_path[:-3] + "_latest.pt", body, heads, args, stats, step, dims)
     print("saved", ckpt_path)
 
 
