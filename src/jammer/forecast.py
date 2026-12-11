@@ -61,21 +61,10 @@ def time_features(T):
     return np.stack([np.log1p(s) / 6.0, s / 600.0], 1)
 
 
-def inputs(ac_z, lm_z=None, h_z=None):
-    """Model inputs for one track, with the availability shift applied.
-    ac_z[T, 69], lm_z[T, 8], h_z[T, 2048] are z-scored features at their
-    nominal steps. Returns dict of arrays whose row t is usable at step t."""
-    x = {"ac": np.concatenate([shift(ac_z), time_features(len(ac_z))], 1)}
-    if lm_z is not None:
-        x["lm"] = shift(lm_z)
-        x["h"] = shift(h_z)
-    return x
-
-
 def summarise(x, spans=SPANS):
     """Causal summaries of x[B, L, F]: the current row plus mean, std and
-    slope (per step) over the trailing `spans` rows, truncated at the start.
-    Returns [B, L, F * (1 + 3 * len(spans))]."""
+    change (slope times span) over the trailing `spans` rows, truncated at
+    the start. Returns [B, L, F * (1 + 3 * len(spans))]."""
     B, L, _ = x.shape
     xd = x.double()
     i = torch.arange(L, device=x.device, dtype=torch.float64)[None, :, None]
@@ -93,8 +82,26 @@ def summarise(x, spans=SPANS):
         var = ((c2[:, t + 1] - c2[:, lo]) / m - mean**2).clamp(min=0)
         imean = (t.double()[None, :, None] + lo.double()[None, :, None]) / 2
         slope = (ci[:, t + 1] - ci[:, lo] - imean * s1) / (m * (m * m - 1) / 12).clamp(min=1)
-        out += [mean.float(), var.sqrt().float(), slope.float()]
+        out += [mean.float(), var.sqrt().float(), (slope * n).float()]
     return torch.cat(out, -1)
+
+
+def _summary(a):
+    return summarise(torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32))[None])[0].numpy().astype(np.float16)
+
+
+def inputs(ac_z, lm_z=None, h_z=None):
+    """Model inputs for one track, with the availability shift applied.
+    ac_z[T, 69], lm_z[T, 8], h_z[T, 2048] are z-scored features at their
+    nominal steps. Returns a dict whose row t is usable at step t:
+    "ac" = summaries (last 1 / 4 / 16 s) of the acoustic features plus two
+    elapsed-time features, "lm" = the same summaries of nll / entropy,
+    "h" = the LM hidden states (mid and last layer)."""
+    x = {"ac": np.concatenate([_summary(shift(ac_z)), time_features(len(ac_z)).astype(np.float16)], 1)}
+    if lm_z is not None:
+        x["lm"] = _summary(shift(lm_z))
+        x["h"] = shift(h_z)
+    return x
 
 
 def trailing_mean(x, n):
@@ -120,28 +127,30 @@ class Heads(nn.Module):
 
 
 class Short(nn.Module):
-    """MLP on causal summaries of the last 1 / 4 / 16 s. With lm=True it also
-    reads the frozen LM: current hidden states (mid + last layer), their mean
-    over the past 4 s, and the same summaries of nll / entropy."""
+    """MLP on the causal summaries of the last 1 / 4 / 16 s. With lm=True it
+    also reads the frozen LM: current hidden states (mid + last layer), their
+    mean over the past 4 s, and the summaries of nll / entropy."""
 
-    def __init__(self, n_ac, lm=False, n_lm=8, n_h=2048, width=512, p=0.1):
+    def __init__(self, n_ac, lm=False, n_lm=80, n_h=2048, width=512, p=0.2, hp=0.3, hd=128):
         super().__init__()
-        k = 1 + 3 * len(SPANS)
-        n = n_ac * k
+        n = n_ac
         if lm:
-            self.hproj = nn.Sequential(nn.Dropout(0.2), nn.Linear(2 * n_h, 256))
-            n += n_lm * k + 256
+            self.hproj = nn.Sequential(nn.Dropout(hp), nn.Linear(2 * n_h, hd))
+            n += n_lm + hd
         self.lm = lm
         self.mlp = nn.Sequential(nn.Linear(n, width), nn.GELU(), nn.Dropout(p),
                                  nn.Linear(width, width), nn.GELU(), nn.Dropout(p))
         self.heads = Heads(width)
 
-    def forward(self, x):
-        f = [summarise(x["ac"])]
+    def features(self, x):
+        f = [x["ac"].float()]
         if self.lm:
             h = x["h"].float()
-            f += [summarise(x["lm"]), self.hproj(torch.cat([h, trailing_mean(h, 20)], -1))]
-        z = self.mlp(torch.cat(f, -1))
+            f += [x["lm"].float(), self.hproj(torch.cat([h, trailing_mean(h, 20)], -1))]
+        return torch.cat(f, -1)
+
+    def forward(self, x):
+        z = self.mlp(self.features(x))
         return self.heads(z) + (z,)
 
 
@@ -178,43 +187,65 @@ class Block(nn.Module):
 
 
 class Long(nn.Module):
-    """Causal transformer over 5 Hz inputs (rotary positions, so a window may
-    start anywhere). With lm=True the LM hidden states (linearly projected)
-    and nll / entropy are concatenated to the inputs. Sequences longer than
-    CONTEXT go through `predict`, which slides a window."""
+    """A frozen, trained Short model plus a causal transformer (rotary
+    positions, so a window may start anywhere) over the Short model's
+    per-step state, optionally concatenated with its raw inputs. The
+    transformer's output is added to the Short model's outputs through a
+    zero-initialised layer, so before training Long equals Short and what it
+    learns is only what attention over up to CONTEXT steps adds. Sequences
+    longer than CONTEXT go through `predict`."""
 
-    def __init__(self, n_ac, lm=False, n_lm=8, n_h=2048, d=256, layers=6, heads=4, p=0.1):
+    def __init__(self, short, d=256, layers=6, heads=4, p=0.2, raw=False, width=512):
         super().__init__()
-        n = n_ac
-        if lm:
-            self.hproj = nn.Sequential(nn.Dropout(0.2), nn.Linear(n_h, 128))
-            n += n_lm + 128
-        self.lm = lm
+        self.short = short.requires_grad_(False)
+        self.raw = raw
+        n = width
+        if raw:
+            self.rawdrop = nn.Dropout(0.3)
+            n += short.mlp[0].in_features
         self.embed = nn.Linear(n, d)
         self.blocks = nn.ModuleList([Block(d, heads, p) for _ in range(layers)])
         self.norm = nn.LayerNorm(d)
-        self.heads = Heads(d)
+        self.delta = Heads(d)
+        nn.init.zeros_(self.delta.out.weight)
+        nn.init.zeros_(self.delta.out.bias)
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.short.eval()
+        return self
 
     def forward(self, x):
-        f = [x["ac"]]
-        if self.lm:
-            f += [x["lm"], self.hproj(x["h"].float())]
-        z = self.embed(torch.cat(f, -1))
+        dev = x["ac"].device.type
+        with torch.no_grad(), torch.autocast(dev, enabled=False):  # the frozen part stays in full precision
+            f = self.short.features(x)
+            z0 = self.short.mlp(f)
+            mu, logvar, logit = self.short.heads(z0)
+        z = self.embed(torch.cat([z0, self.rawdrop(f)], -1) if self.raw else z0)
         L = z.shape[1]
         i = torch.arange(L, device=z.device)
         mask = i[None, :] <= i[:, None]
         for b in self.blocks:
             z = b(z, mask)
-        z = self.norm(z)
-        return self.heads(z) + (z,)
+        z = self.norm(z).float()
+        with torch.autocast(dev, enabled=False):
+            o = self.delta.out(z)
+        W = len(WINDOWS)
+        dmu = o[..., : W * ND].reshape(mu.shape)
+        dlv = o[..., W * ND : 2 * W * ND].reshape(mu.shape)
+        return mu + dmu, (logvar + dlv).clamp(-7, 5), logit + o[..., 2 * W * ND :], z
 
 
-MODELS = {"A-short": (Short, False), "L-short": (Short, True), "A-long": (Long, False), "L-long": (Long, True)}
+MODELS = ["A-short", "L-short", "A-long", "L-long"]
+N_AC = 69 * (1 + 3 * len(SPANS)) + 2
 
 
-def build(name, n_ac):
-    cls, lm = MODELS[name]
-    return cls(n_ac, lm=lm)
+def build(name, n_ac=N_AC, **kw):
+    """A-/L- = acoustic inputs only / plus frozen LM features; -short = MLP,
+    -long = that MLP (to be loaded from a trained checkpoint, then frozen)
+    plus the context transformer. `kw` goes to Long."""
+    short = Short(n_ac, lm=name.startswith("L"))
+    return short if name.endswith("short") else Long(short, **kw)
 
 
 @torch.no_grad()
@@ -222,16 +253,19 @@ def predict(model, x, context=CONTEXT, hop=128):
     """Outputs for whole tracks x (dict of [B, L, .]). Short models see the
     whole sequence (their receptive field is 16 s by construction). Long
     models run on windows of `context` steps every `hop` steps and keep each
-    window's last `hop` outputs, so every step has context - hop < n <= context
-    steps of context (or everything since the track start)."""
+    window's last `hop` outputs (the final window ends at the track end), so
+    every step has context - hop < n <= context steps of context (or
+    everything since the track start)."""
     L = x["ac"].shape[1]
     if isinstance(model, Short) or L <= context:
         return model(x)
-    out = [model({k: v[:, :context] for k, v in x.items()})]
-    for a in range(hop, L - context + hop, hop):
-        o = model({k: v[:, a : a + context] for k, v in x.items()})
-        out.append(tuple(u[:, -hop:] for u in o))
-    return tuple(torch.cat(u, 1)[:, :L] for u in zip(*out))
+    out, end = [model({k: v[:, :context] for k, v in x.items()})], context
+    while end < L:
+        b = min(end + hop, L)
+        o = model({k: v[:, b - context : b] for k, v in x.items()})
+        out.append(tuple(u[:, end - b :] for u in o))
+        end = b
+    return tuple(torch.cat(u, 1) for u in zip(*out))
 
 
 def loss_fn(mu, logvar, logit, y, valid, drop):

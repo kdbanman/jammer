@@ -1,8 +1,9 @@
 """Stage 3: pack the features and train the four forecasting models.
 
     modal run cloud/train.py::pack
-    modal run --detach cloud/train.py::main          # 4 models x 3 seeds
-Each run writes runs/<model>_s<seed>/{ckpt.pt, log.json, pred.npz}."""
+    modal run --detach cloud/train.py::sweep         # schedule length per model, seed 0, judged on val
+    modal run --detach cloud/train.py::main          # 4 models x 3 seeds at the chosen lengths
+Each run writes runs/<tag>/{ckpt.pt, log.json, pred.npz}; tag = <model>_s<seed> for the final runs."""
 
 import json
 import os
@@ -18,7 +19,8 @@ image = (
 )
 PACK = "/data/pack"
 CROP, BATCH = 1024, 32
-EPOCHS = {"A-short": 60, "L-short": 60, "A-long": 120, "L-long": 120}
+EPOCHS = {"A-short": 48, "L-short": 16, "A-long": 8, "L-long": 8}  # chosen on val, see `sweep`
+LONG_KW = {"raw": True}  # state + raw inputs: val 0.477 vs 0.486 without (A-long, seed 0, 8 epochs)
 LR = {"A-short": 1e-3, "L-short": 1e-3, "A-long": 3e-4, "L-long": 3e-4}
 
 
@@ -70,6 +72,17 @@ def pack_remote():
     return dict(Counter(t["split"] for t in index)), N
 
 
+@app.function(image=image, volumes={"/data": vol}, timeout=1800, memory=4096)
+def check_pack():
+    """Fraction of all-zero hidden-state rows in each twentieth of the pack
+    (a complete pack has none)."""
+    import numpy as np
+
+    h = np.load(f"{PACK}/h.npy", mmap_mode="r")
+    edges = np.linspace(0, len(h), 21).astype(int)
+    return len(h), [float((np.abs(h[a:b:50]).max(1) == 0).mean()) for a, b in zip(edges[:-1], edges[1:])]
+
+
 def crops(tracks, rng, lead):
     """One random crop of CROP steps per track, in shuffled batches. The
     first `lead` steps of a crop that does not start at the track start are
@@ -117,8 +130,7 @@ def predict_tracks(model, tracks, amp):
     return outs, tot / max(cnt, 1)
 
 
-@app.function(image=image, volumes={"/data": vol}, gpu="T4", cpu=4, memory=40960, timeout=3 * 3600)
-def train(name, seed, epochs=0):
+def run_training(name, seed, epochs=0, tag="", kw=None):
     import time
 
     import numpy as np
@@ -129,20 +141,25 @@ def train(name, seed, epochs=0):
     t0 = time.time()
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    lm = F.MODELS[name][1]
+    lm = name.startswith("L")
     amp = name.endswith("long")
     tracks = load_tracks(PACK, lm)
     tr = [t for t in tracks if t["split"] == "train"]
     va = [t for t in tracks if t["split"] == "val"]
     print(name, seed, len(tr), "train tracks, loaded in", round(time.time() - t0), "s", flush=True)
-    model = F.build(name, tr[0]["x"]["ac"].shape[1]).cuda()
+    kw = (LONG_KW if kw is None else kw) if amp else {}
+    model = F.build(name, **kw).cuda()
+    if amp:  # the long model sits on the trained short model of the same seed
+        model.short.load_state_dict(torch.load(f"/data/runs/{name[0]}-short_s{seed}/ckpt.pt"))
     epochs = epochs or EPOCHS[name]
     steps = epochs * -(-len(tr) // BATCH)
-    opt = torch.optim.AdamW(model.parameters(), lr=LR[name], weight_decay=0.05)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR[name], weight_decay=0.05)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, LR[name], total_steps=steps, pct_start=0.05, anneal_strategy="cos")
     scaler = torch.amp.GradScaler(enabled=amp)
-    lead = max(F.SPANS) if name.endswith("short") else 0
-    best, best_state, log = float("inf"), None, []
+    lead = 20 if lm else 0  # the 4 s mean of the hidden state is truncated at a crop start
+    _, v0 = predict_tracks(model, va, amp)
+    print("val before training", v0.tolist(), flush=True)
+    best, best_state, log = float(v0[0]), {k: p.detach().clone() for k, p in model.state_dict().items()}, []
     for ep in range(epochs):
         model.train()
         run, nb = np.zeros(3), 0
@@ -159,14 +176,13 @@ def train(name, seed, epochs=0):
             sched.step()
             run += [float(loss), float(g), float(b)]
             nb += 1
-        if ep % 2 == 1 or ep == epochs - 1:
-            _, v = predict_tracks(model, va, amp)
-            log.append({"epoch": ep + 1, "train": (run / nb).tolist(), "val": v.tolist(), "s": time.time() - t0})
-            print(log[-1], flush=True)
-            if v[0] < best:
-                best, best_state = v[0], {k: p.detach().clone() for k, p in model.state_dict().items()}
+        _, v = predict_tracks(model, va, amp)
+        log.append({"epoch": ep + 1, "train": (run / nb).tolist(), "val": v.tolist(), "s": time.time() - t0})
+        print(log[-1], flush=True)
+        if v[0] < best:
+            best, best_state = v[0], {k: p.detach().clone() for k, p in model.state_dict().items()}
     model.load_state_dict(best_state)
-    out = f"/data/runs/{name}_s{seed}"
+    out = f"/data/runs/{tag or f'{name}_s{seed}'}"
     os.makedirs(out, exist_ok=True)
     torch.save(best_state, f"{out}/ckpt.pt")
     ev = [t for t in tracks if t["split"] in ("val", "test", "case")]
@@ -175,20 +191,35 @@ def train(name, seed, epochs=0):
              mu=np.concatenate([o[0] for o in outs]).astype(np.float16),
              logvar=np.concatenate([o[1] for o in outs]).astype(np.float16),
              logit=np.concatenate([o[2] for o in outs]).astype(np.float16))
-    res = {"model": name, "seed": seed, "best_val": best, "epochs": epochs, "seconds": time.time() - t0,
+    res = {"model": name, "seed": seed, "tag": tag, "kw": kw, "val_before": float(v0[0]), "best_val": float(best), "best_epoch": min([{"epoch": 0, "val": v0}] + log, key=lambda l: l["val"][0])["epoch"], "epochs": epochs, "seconds": time.time() - t0,
            "params": sum(p.numel() for p in model.parameters()), "log": log}
     json.dump(res, open(f"{out}/log.json", "w"))
     vol.commit()
     return {k: v for k, v in res.items() if k != "log"}
 
 
+@app.function(image=image, volumes={"/data": vol}, gpu="T4", cpu=4, memory=16384, timeout=2 * 3600)
+def train(name, seed, epochs=0, tag="", kw=None):
+    return run_training(name, seed, epochs, tag, kw)
+
+
+@app.function(image=image, volumes={"/data": vol}, gpu="T4", cpu=4, memory=36864, timeout=2 * 3600)
+def train_lm(name, seed, epochs=0, tag="", kw=None):
+    return run_training(name, seed, epochs, tag, kw)
+
+
 @app.function(image=image, volumes={"/data": vol}, timeout=6 * 3600)
-def train_all(models, seeds, epochs=0):
-    jobs = [(m, s, epochs) for m in models for s in seeds]
+def train_all(jobs):
+    calls = [(train_lm if j[0].startswith("L") else train).spawn(*j) for j in jobs]
     out = []
-    for r in train.starmap(jobs, return_exceptions=True):
+    for c in calls:
+        try:
+            r = c.get()
+            r["best_val"] = float(r["best_val"])
+        except Exception as e:
+            r = repr(e)
         print(r, flush=True)
-        out.append(repr(r) if isinstance(r, Exception) else r)
+        out.append(r)
     return out
 
 
@@ -199,5 +230,24 @@ def pack():
 
 @app.local_entrypoint()
 def main(models: str = "A-short,L-short,A-long,L-long", seeds: str = "0,1,2", epochs: int = 0):
-    for r in train_all.remote(models.split(","), [int(s) for s in seeds.split(",")], epochs):
+    for r in train_all.remote([(m, int(s), epochs, "", None) for m in models.split(",") for s in seeds.split(",")]):
         print(r)
+
+
+@app.local_entrypoint()
+def sweep(which: str = "short", models: str = "A-long,L-long"):
+    """Seed-0 runs judged on val. short: schedule length of L-short.
+    long: schedule length and inputs (state only, or state + raw inputs) of the
+    context transformer; needs the final short runs of seed 0."""
+    if which == "short":
+        jobs = [("L-short", 0, e, f"sweep/L-short_e{e}", None) for e in (2, 4, 8, 16)]  # 0.503, 0.438, 0.409, 0.406
+    else:
+        jobs = [(m, 0, e, f"sweep/{m}_e{e}_raw{int(raw)}", {"raw": raw})
+                for m in models.split(",") for e in (8,) for raw in (False, True)]
+    for r in train_all.remote(jobs):
+        print(r)
+
+
+@app.local_entrypoint()
+def check():
+    print(check_pack.remote())

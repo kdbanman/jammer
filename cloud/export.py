@@ -1,7 +1,8 @@
 """Stage 4: per-track exports, shards and manifest under export/ on the volume.
 
     modal run cloud/export.py                      # picks the best long run by val loss
-    modal deploy cloud/export.py                   # file endpoint (needs secret jammer-export-token: TOKEN=...)
+    modal deploy cloud/export.py                   # file endpoint, guarded by the token in export_token.txt
+                                                   # on the volume (written by the export, outside export/)
 
 Layout of export/: README.md, index.json, manifest.json, models/, tracks/<name>.npz,
 audio/<name>.mp3 (test + case splits only), shards/*.tar (<= 500 MB each)."""
@@ -20,6 +21,7 @@ image = (
 )
 web_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]>=0.115", "starlette>=0.40")
 X = "/data/export"
+TOKEN_FILE = "/data/export_token.txt"
 SHARD = 500 * 1000 * 1000
 
 README = """# jammer E1/E2 export
@@ -45,7 +47,7 @@ tracks/<name>.npz
   label_repeat_pairs[n, 5]  (start1_s, start2_s, span_s, similarity, continuation_similarity);
                       NON-CAUSAL
 index.json   one entry per track: name, split, jamendo_id, artist, title, licence, duration, steps
-models/      checkpoints (state dicts for jammer.forecast.build(name, 71)) and stats.npz
+models/      checkpoints (state dicts for jammer.forecast.build(name)) and stats.npz
 audio/       MP3s of the test and case splits (case tracks are CC BY-NC-ND: private use only)
 shards/      tar files of tracks/ and audio/, listed with sha256 in manifest.json
 """
@@ -62,8 +64,8 @@ def sha256(path):
 
 
 def best_run(models):
-    runs = [json.load(open(f"/data/runs/{d}/log.json")) for d in sorted(os.listdir("/data/runs"))
-            if d.rsplit("_s", 1)[0] in models and d.rsplit("_s", 1)[1] in ("0", "1", "2") and os.path.exists(f"/data/runs/{d}/log.json")]
+    runs = [json.load(open(f"/data/runs/{m}_s{s}/log.json")) for m in models for s in (0, 1, 2)
+            if os.path.exists(f"/data/runs/{m}_s{s}/log.json")]
     r = min(runs, key=lambda r: r["best_val"])
     return r["model"], r["seed"], r["best_val"]
 
@@ -84,17 +86,19 @@ def export_remote(long_model=""):
     shutil.rmtree(X, ignore_errors=True)
     for d in ("tracks/case", "audio/case", "models", "shards"):
         os.makedirs(f"{X}/{d}", exist_ok=True)
-    tracks = load_tracks("/data/pack", F.MODELS[long_name][1])
+    tracks = load_tracks("/data/pack", long_name.startswith("L"))
     n_ac = tracks[0]["x"]["ac"].shape[1]
-    models = {}
+    models, name_of = {}, {"long": long_name, "short": "A-short"}
     for key, name, seed in (("long", long_name, long_seed), ("short", "A-short", short_seed)):
-        m = F.build(name, n_ac).cuda().eval()
+        kw = json.load(open(f"/data/runs/{name}_s{seed}/log.json"))["kw"]
+        m = F.build(name, n_ac, **kw).cuda().eval()
         m.load_state_dict(torch.load(f"/data/runs/{name}_s{seed}/ckpt.pt"))
         models[key] = m
         shutil.copy(f"/data/runs/{name}_s{seed}/ckpt.pt", f"{X}/models/{name}_s{seed}.pt")
     shutil.copy("/data/pack/stats.npz", f"{X}/models/stats.npz")
     json.dump({"long": f"{long_name}_s{long_seed}", "short": f"A-short_s{short_seed}", "n_ac": n_ac,
-               "windows": F.WINDOWS, "build": "jammer.forecast.build(name, n_ac)"}, open(f"{X}/models/models.json", "w"))
+               "long_kw": json.load(open(f"/data/runs/{long_name}_s{long_seed}/log.json"))["kw"],
+               "windows": F.WINDOWS, "build": "jammer.forecast.build(name, **long_kw)"}, open(f"{X}/models/models.json", "w"))
     corpus = {str(x["id"]): x for x in json.load(open("/data/corpus.json"))["tracks"]}
     index = []
     for t in tracks:
@@ -105,7 +109,7 @@ def export_remote(long_model=""):
                "entropy": shift(raw["entropy"].sum(1)), "label_drops": lab["drops"],
                "label_build": shift(lab["build"]), "label_repeat_pairs": lab["pairs"]}
         for key, m in models.items():
-            x = {k: torch.from_numpy(v)[None].cuda() for k, v in t["x"].items() if k == "ac" or m.lm}
+            x = {k: torch.from_numpy(v)[None].cuda() for k, v in t["x"].items() if k == "ac" or name_of[key].startswith("L")}
             with torch.autocast("cuda", dtype=torch.float16, enabled=key == "long"):
                 mu, logvar, logit, z = F.predict(m, x)
             out[f"{key}_mu"] = mu[0].float().cpu().numpy().astype(np.float16)
@@ -145,12 +149,15 @@ def export_remote(long_model=""):
     manifest = {"long_model": f"{long_name}_s{long_seed}", "short_model": f"A-short_s{short_seed}",
                 "tracks": len(index), "files": listed}
     json.dump(manifest, open(f"{X}/manifest.json", "w"), indent=1)
+    if not os.path.exists(TOKEN_FILE):
+        import secrets
+
+        open(TOKEN_FILE, "w").write(secrets.token_urlsafe(36))
     vol.commit()
-    return manifest
+    return manifest, open(TOKEN_FILE).read().strip()
 
 
-@app.function(image=web_image, volumes={"/data": vol}, secrets=[modal.Secret.from_name("jammer-export-token")],
-              scaledown_window=120, max_containers=2, timeout=600)
+@app.function(image=web_image, volumes={"/data": vol}, scaledown_window=120, max_containers=2, timeout=600)
 @modal.asgi_app()
 def files():
     """GET /<path under export/> with ?token=... or header x-token. Range requests supported."""
@@ -160,11 +167,12 @@ def files():
     from fastapi.responses import FileResponse
 
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    token = open(TOKEN_FILE).read().strip()
 
     @api.get("/{path:path}")
     def get(path: str, request: Request):
         tok = request.query_params.get("token") or request.headers.get("x-token") or ""
-        if not hmac.compare_digest(tok, os.environ["TOKEN"]):
+        if not hmac.compare_digest(tok, token):
             raise HTTPException(403)
         full = os.path.realpath(os.path.join(X, path or "manifest.json"))
         if not full.startswith(X + "/") or not os.path.isfile(full):
@@ -176,7 +184,8 @@ def files():
 
 @app.local_entrypoint()
 def main(long_model: str = ""):
-    m = export_remote.remote(long_model)
+    m, token = export_remote.remote(long_model)
     os.makedirs("out/e1e2", exist_ok=True)
     json.dump(m, open("out/e1e2/manifest.json", "w"), indent=1)
+    open("out/e1e2/token.txt", "w").write(token)  # out/ is git-ignored
     print(json.dumps(m, indent=1)[:3000])

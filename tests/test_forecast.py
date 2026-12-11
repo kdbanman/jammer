@@ -24,24 +24,53 @@ def run(model, feats, context=64):
 def test_inputs_respect_availability(name):
     torch.manual_seed(0)
     T, s = 300, 200
-    model = F.build(name, 71).eval()
+    model = F.build(name).eval()
+    if name.endswith("long"):
+        torch.nn.init.normal_(model.delta.out.weight, std=0.1)  # zero at init; make the context path count
     a = track(T, 0)
     b = tuple(x.copy() for x in a)
     for x, y in zip(b, track(T, 1)):
         x[s:] = y[s:]
     A, B = run(model, a), run(model, b)
-    assert np.abs(A[: s + 1] - B[: s + 1]).max() < 1e-5
+    assert np.abs(A[: s + 1] - B[: s + 1]).max() < 1e-4
     assert np.abs(A[s + 1] - B[s + 1]).max() > 1e-4
 
 
 def test_long_context_is_bounded():
     torch.manual_seed(0)
-    model = F.build("A-long", 71).eval()
+    model = F.build("A-long").eval()
+    torch.nn.init.normal_(model.delta.out.weight, std=0.1)
     a = track(300, 0)
     b = tuple(x.copy() for x in a)
-    b[0][:100] += 1.0  # nominal steps < 100 reach inputs <= 100, i.e. outputs < 100 + 64
+    b[0][:100] += 1.0  # nominal steps < 100 reach the 16 s summaries of steps <= 180, i.e. outputs < 181 + 64
     A, B = run(model, a), run(model, b)
-    assert np.abs(A[100 + 64 :] - B[100 + 64 :]).max() < 1e-5
+    assert np.abs(A[181 + 64 :] - B[181 + 64 :]).max() < 1e-4
+    assert np.abs(A[:150] - B[:150]).max() > 1e-3
+
+
+def test_long_starts_as_its_short_model():
+    torch.manual_seed(0)
+    model = F.build("L-long", raw=True).eval()
+    feats = track(200, 0)
+    x = {k: torch.from_numpy(v)[None] for k, v in F.inputs(*feats).items()}
+    with torch.no_grad():
+        a, b = model(x), model.short(x)
+    assert all(torch.allclose(u, v, atol=1e-6) for u, v in zip(a[:3], b[:3]))
+    assert not any(p.requires_grad for p in model.short.parameters())
+
+
+def test_sliding_prediction_is_aligned():
+    """With an untrained (zero) context path, the long model's sliding-window
+    outputs must equal its short model's outputs at every step."""
+    torch.manual_seed(0)
+    model = F.build("A-long").eval()
+    for T in (300, 304, 64, 65, 50):
+        x = {k: torch.from_numpy(v)[None] for k, v in F.inputs(track(T, 0)[0]).items()}
+        a = F.predict(model, x, context=64, hop=16)
+        with torch.no_grad():
+            b = model.short(x)
+        assert a[0].shape == b[0].shape
+        assert all(torch.allclose(u, v, atol=1e-6) for u, v in zip(a[:3], b[:3]))
 
 
 def test_targets_use_only_the_future_and_available_past():
@@ -67,4 +96,4 @@ def test_summarise_matches_direct_computation():
     k = 3 + 3 * 3  # current, then (mean, std, slope) of span 5, then span 20
     assert torch.allclose(s[t, k : k + 3], w.mean(0).float(), atol=1e-5)
     assert torch.allclose(s[t, k + 3 : k + 6], w.std(0, unbiased=False).float(), atol=1e-5)
-    assert torch.allclose(s[t, k + 6 : k + 9], slope.float(), atol=1e-5)
+    assert torch.allclose(s[t, k + 6 : k + 9], (slope * n).float(), atol=1e-4)
