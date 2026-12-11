@@ -1,0 +1,283 @@
+import numpy as np
+import pytest
+import torch
+
+from jammer import bodydata as bd
+from jammer.body import DT, FAST_LAG, KC_TAU, N_COORD, SLOW_EVERY, Body, BodyStream, rollout_stream
+
+F, S = 12, 20
+
+
+def make(use_slow=True, seed=0):
+    torch.manual_seed(seed)
+    body = Body(F, S, use_slow=use_slow)
+    # default init is small; scale up so u and the stiffness targets move
+    with torch.no_grad():
+        for p in body.parameters():
+            p.mul_(3.0)
+    return body.eval()
+
+
+def inputs(B=2, L=200, seed=1):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(B, L, F, generator=g), torch.randn(B, L // SLOW_EVERY, S, generator=g)
+
+
+def test_param_budget():
+    assert sum(p.numel() for p in Body(14, 370).parameters()) < 300_000
+
+
+def test_natural_frequencies_span():
+    body = Body(F, S)
+    k_lo, _ = body.stiffness_damping(torch.zeros(1, 2 * N_COORD))
+    k_hi, _ = body.stiffness_damping(torch.ones(1, 2 * N_COORD))
+    f_lo, f_hi = k_lo.sqrt() / (2 * np.pi), k_hi.sqrt() / (2 * np.pi)
+    assert 0.45 < f_lo.min() < 0.6 and 3.5 < f_hi.max() < 4.2
+
+
+def _simulate(body, u_fn, kc_fn, steps=3000, B=64):
+    q, v = torch.zeros(B, N_COORD), torch.zeros(B, N_COORD)
+    peak = 0.0
+    for t in range(steps):
+        q, v = body.physics(q, v, kc_fn(t, q, v), u_fn(t, q, v))
+        peak = max(peak, q.abs().max().item())
+    assert torch.isfinite(q).all()
+    return peak
+
+
+def test_stable_random_control():
+    body = Body(F, S)
+    g = torch.Generator().manual_seed(0)
+    u = lambda t, q, v: torch.rand(q.shape, generator=g) * 2 - 1
+    kc = lambda t, q, v: torch.rand(q.shape[0], 2 * N_COORD, generator=g)
+    assert _simulate(body, u, kc) < 2.0
+
+
+def test_stable_adversarial_control():
+    """Bang-bang control pumping energy (u = sign(v)), at every corner of the
+    stiffness/damping box, with resonant square waves, and with stiffness
+    driven to pump parametrically through the controller's 1 s integrator."""
+    body = Body(F, S)
+    corners = [torch.tensor([s, z]).repeat_interleave(N_COORD)[None] for s in (0.0, 1.0) for z in (0.0, 1.0)]
+    pump_u = lambda t, q, v: torch.where(v >= 0, 1.0, -1.0)
+    peaks = [_simulate(body, pump_u, lambda t, q, v, c=c: c.expand(len(q), -1)) for c in corners]
+
+    kc_state = {}
+
+    def pump_kc(t, q, v):  # target: stiff while returning to centre, soft while leaving; least damping
+        s = (q * v < 0).float()
+        target = torch.cat([s, torch.zeros_like(s)], 1)
+        kc = kc_state.get("kc", torch.full_like(target, 0.5))
+        kc_state["kc"] = kc + (DT / KC_TAU) * (target - kc)  # the controller's 1 s integrator
+        return kc_state["kc"]
+
+    peaks.append(_simulate(body, pump_u, pump_kc))
+    for hz in (0.5, 1.0, 2.0, 4.0, 12.5, 25.0):
+        sq = lambda t, q, v, hz=hz: torch.full_like(q, 1.0 if int(2 * hz * t / 50) % 2 == 0 else -1.0)
+        peaks.append(_simulate(body, sq, lambda t, q, v: corners[0].expand(len(q), -1)))
+    assert max(peaks) < 6.0, peaks
+    assert peaks[0] < 4.2  # softest, least damped corner: analytic estimate ~3.8
+
+
+@pytest.mark.parametrize("use_slow", [True, False])
+def test_unroll_bounded_for_any_weights(use_slow):
+    body = make(use_slow, seed=3)
+    with torch.no_grad():
+        for p in body.parameters():
+            p.mul_(20.0)  # saturate everything
+        fast, slow = inputs(B=4, L=1000)
+        out = body.unroll(5 * fast, 5 * slow)
+    assert torch.isfinite(out["q"]).all() and out["q"].abs().max() < 6.0
+    assert out["u"].abs().max() <= 1.0
+    assert 0 <= out["stiff"].min() and out["stiff"].max() <= 1 and 0 <= out["damp"].min() and out["damp"].max() <= 1
+
+
+@pytest.mark.parametrize("use_slow", [True, False])
+def test_fast_lag_and_causality(use_slow):
+    """Perturbing fast[T:] leaves q[< T + FAST_LAG] unchanged and changes
+    q[T + FAST_LAG] (the lag is exactly 6 frames, not more)."""
+    body = make(use_slow)
+    fast, slow = inputs()
+    T = 93
+    fast2 = fast.clone()
+    fast2[:, T:] += 1.0
+    with torch.no_grad():
+        a, b = body.unroll(fast, slow)["q"], body.unroll(fast2, slow)["q"]
+    assert torch.equal(a[:, : T + FAST_LAG], b[:, : T + FAST_LAG])
+    assert (a[:, T + FAST_LAG] != b[:, T + FAST_LAG]).any()
+
+
+def test_slow_lag_and_causality():
+    """slow[j] is first used at frame 10 (j + 1): one 5 Hz step late."""
+    body = make(True)
+    fast, slow = inputs()
+    j = 7
+    slow2 = slow.clone()
+    slow2[:, j:] += 1.0
+    with torch.no_grad():
+        a, b = body.unroll(fast, slow), body.unroll(fast, slow2)
+    first = SLOW_EVERY * (j + 1)
+    for k in ("q", "stiff", "u"):
+        assert torch.equal(a[k][:, :first], b[k][:, :first])
+    assert (a["q"][:, first] != b["q"][:, first]).any()
+
+
+def test_reactive_body_ignores_slow():
+    body = make(False)
+    fast, slow = inputs()
+    with torch.no_grad():
+        a, b, c = body.unroll(fast, slow)["q"], body.unroll(fast, slow + 5)["q"], body.unroll(fast, None)["q"]
+    assert torch.equal(a, b) and torch.equal(a, c)
+
+
+def test_stiffness_only_from_slow_pathway_and_rate_limited():
+    body = make(True)
+    fast, slow = inputs()
+    with torch.no_grad():
+        a, b = body.unroll(fast, slow), body.unroll(fast + torch.randn_like(fast), slow)
+    assert torch.equal(a["stiff"], b["stiff"]) and torch.equal(a["damp"], b["damp"])
+    assert not torch.equal(a["u"], b["u"])
+    # 1 s leaky integrator: at most 2 % of the range per frame
+    assert a["stiff"].diff(dim=1).abs().max() <= 0.02 + 1e-6
+
+
+@pytest.mark.parametrize("use_slow", [True, False])
+def test_streaming_equals_batched(use_slow):
+    body = make(use_slow)
+    fast, slow = inputs(B=3, L=237)  # length not a multiple of 10
+    slow = torch.randn(3, 24, S)
+    with torch.no_grad():
+        out = body.unroll(fast, slow)
+    for i in (0, 2):
+        q, tension, effort = rollout_stream(body, fast[i], slow[i])
+        assert q.shape == (237, N_COORD)
+        np.testing.assert_allclose(q, out["q"][i].numpy(), atol=1e-5)
+        np.testing.assert_allclose(tension, out["stiff"][i].mean(1).numpy(), atol=1e-5)
+        np.testing.assert_allclose(effort, (out["u"][i] ** 2).mean(1).numpy(), atol=1e-5)
+    assert np.abs(q).max() > 0.05  # the comparison is not between two flat lines
+
+
+def test_stream_step_api():
+    s = BodyStream(make(True))
+    q, aux = s.step(np.zeros(F, np.float32))
+    assert q.shape == (N_COORD,) and set(aux) == {"tension", "effort", "speed"}
+
+
+# -- data ----------------------------------------------------------------------
+def fake_raw(T=3007, seed=0, slow=False):
+    r = np.random.default_rng(seed)
+    t = dict(name=f"t{seed}", fast=r.normal(size=(T, F)).astype(np.float32) * 3 + 1, slow=None, labels={}, drops=[20.0])
+    if slow:
+        t["slow"] = r.normal(size=(T // 10, S)).astype(np.float32)
+    return t
+
+
+def test_prepare_shapes_and_stats():
+    tracks, stats = bd.prepare([fake_raw(3007, 0), fake_raw(4100, 1)])
+    t = tracks[0]
+    assert t["fast"].shape == (3000, F) and t["slow"].shape == (300, 6 * F) and t["music"].shape == (600, bd.N_DESC)
+    allfast = np.concatenate([x["fast"] for x in tracks])
+    np.testing.assert_allclose(allfast.mean(0), 0, atol=1e-3)
+    np.testing.assert_allclose(allfast.std(0), 1, atol=1e-3)
+    # held-out tracks use the given statistics, not their own
+    test, _ = bd.prepare([fake_raw(3000, 2)], stats)
+    raw = fake_raw(3000, 2)["fast"]
+    np.testing.assert_allclose(test[0]["fast"], (raw - stats["fast_mean"]) / stats["fast_std"], atol=1e-5)
+
+
+def test_slow_standin_is_causal():
+    x = np.random.default_rng(0).normal(size=(5000, F)).astype(np.float32)
+    y = x.copy()
+    j = 311
+    y[10 * (j + 1) :] += 3.0  # change everything after the end of 5 Hz step j
+    a, b = bd.slow_standin(x), bd.slow_standin(y)
+    assert a.shape == (500, 6 * F)
+    assert np.array_equal(a[: j + 1], b[: j + 1]) and not np.allclose(a[j + 1], b[j + 1])
+    # 4 s mean at step j is the mean of the last 200 frames
+    np.testing.assert_allclose(a[j, :F], x[10 * (j + 1) - 200 : 10 * (j + 1)].mean(0), atol=1e-5)
+
+
+def test_target_views():
+    tracks, _ = bd.prepare([fake_raw(6000, 0)])
+    t, t0 = tracks[0], 1200
+    now, nxt = bd.music_now(t, t0), bd.music_next(t, t0)
+    assert now.shape == (40, bd.N_DESC) and nxt.shape == (80, bd.N_DESC)
+    np.testing.assert_allclose(now[0], t["fast"][t0 : t0 + 5, : bd.N_DESC].mean(0), atol=1e-6)
+    np.testing.assert_allclose(nxt[0], t["fast"][t0 + 200 : t0 + 205, : bd.N_DESC].mean(0), atol=1e-6)
+    np.testing.assert_allclose(nxt[-1], t["fast"][t0 + 595 : t0 + 600, : bd.N_DESC].mean(0), atol=1e-6)
+
+
+def test_sample_batch():
+    tracks, _ = bd.prepare([fake_raw(12000 + 500 * i, i) for i in range(4)])
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        b = bd.sample_batch(tracks, 16, 200, rng)
+        assert b["fast"].shape == (16, 400, F) and b["slow"].shape == (16, 40, 6 * F)
+        assert b["now"].shape == (16, 40, bd.N_DESC) and b["next"].shape == (16, 80, bd.N_DESC)
+        tid, t0 = b["track"].numpy(), b["t0"].numpy()
+        assert np.bincount(tid).max() == 8  # half from one track
+        for i in set(tid):
+            ts = np.sort(t0[tid == i])
+            assert (np.diff(ts) >= bd.MIN_GAP).all()
+            assert ts.min() >= bd.BURN_MAX and ts.max() + bd.OBS + bd.NEXT <= len(tracks[i]["fast"])
+        assert (t0 % 10 == 0).all()
+        # window alignment: fast ends at the end of the observed window
+        i, s = tid[0], t0[0]
+        assert np.array_equal(b["fast"][0].numpy(), tracks[i]["fast"][s - 200 : s + 200])
+        assert np.array_equal(b["slow"][0].numpy(), tracks[i]["slow"][(s - 200) // 10 : (s + 200) // 10])
+
+
+def test_sample_batch_shuffle_slow_and_short_tracks():
+    tracks, _ = bd.prepare([fake_raw(12000, 0), fake_raw(12000, 1), fake_raw(800, 2)])  # last one too short
+    rng = np.random.default_rng(0)
+    a = bd.sample_batch(tracks, 8, 200, rng, shuffle_slow=True)
+    assert a["slow"].shape == (8, 40, 6 * F) and 2 not in a["track"].tolist()
+    i, s = a["track"][0].item(), a["t0"][0].item()
+    assert not np.array_equal(a["slow"][0].numpy(), tracks[i]["slow"][(s - 200) // 10 : (s + 200) // 10])
+
+
+def test_export_loader(tmp_path):
+    r = np.random.default_rng(0)
+    T5 = 400
+    K = bd.EXPORT_KEYS
+    np.savez(
+        tmp_path / "x.npz",
+        **{
+            K["fast"]: r.normal(size=(T5 * 10 + 3, 14)).astype(np.float32),
+            K["fc_mean"]: r.normal(size=(T5, 6, 9)).astype(np.float32),
+            K["fc_logvar"]: r.normal(size=(T5, 6, 9)).astype(np.float32),
+            K["drop"]: r.uniform(size=(T5, 6)).astype(np.float32),
+            K["hidden"]: r.normal(size=(T5, 256)).astype(np.float32),
+            "label_section": np.zeros(T5, np.int64),
+        },
+    )
+    raw = bd.load_track(str(tmp_path / "x.npz"))
+    assert raw["fast"].shape == (4000, 14) and raw["slow"].shape == (400, 370) and "section" in raw["labels"]
+    tracks, _ = bd.prepare([raw])
+    assert tracks[0]["slow"].shape == (400, 370) and tracks[0]["music"].shape == (800, 9)
+    b = bd.sample_batch(tracks, 4, 200, np.random.default_rng(0))
+    out = Body(14, 370).unroll(b["fast"], b["slow"])
+    assert out["q"].shape == (4, 400, N_COORD)
+
+
+def test_e0_loader_and_end_to_end_step():
+    import glob
+
+    paths = sorted(glob.glob("data/signals/*.npz"))[:1]
+    if not paths:
+        pytest.skip("local E0 signals not present")
+    from jammer.eval_body import retrieval
+    from jammer.train_body import Heads, info_nce
+
+    tracks, _ = bd.prepare([bd.load_track(paths[0])])
+    t = tracks[0]
+    assert t["fast"].shape[1] == 12 and t["slow"].shape == (len(t["fast"]) // 10, 72) and np.isfinite(t["fast"]).all()
+    b = bd.sample_batch(tracks, 8, 200, np.random.default_rng(0))
+    body, heads = Body(12, 72), Heads()
+    out = body.unroll(b["fast"], b["slow"])
+    zn, zx = heads.observe(out["q"][:, 200:], 0.1)
+    loss, _ = info_nce(zx, heads.enc_next(b["next"]), heads.scales()[1])
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in body.parameters())
+    r = retrieval(body, heads, tracks, mode="burnin", hop_s=20.0)
+    assert 0 <= r["same"]["next_top1"] <= 1 and r["n"] > 5
