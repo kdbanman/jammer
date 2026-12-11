@@ -10,6 +10,13 @@ A prepared track is
                       end of 5 Hz step j (frames < 10 (j + 1))
     music   [T10, N_DESC]  descriptor mean-pooled to 10 Hz (target views
                       `music_now` / `music_next` slice this)
+    summ    [G, 18]   standardised summary (mean and std over time) of the
+                      "now" descriptor of the window starting at each point
+                      of a 1 s grid (frame BURN_MAX + 50 g)
+    nbr     [G, NBR_K] present-matched neighbours: grid indices of the
+                      windows of the same track whose summary is nearest,
+                      at least 12 s from the anchor and from each other
+                      (-1 where none is left)
     labels  dict of arrays (analysis only, never an input)
     drops   list of drop times in s (non-causal, analysis only; may be empty)
 
@@ -35,6 +42,8 @@ NEXT = 8 * FPS  # "next" target span, right after the observed window
 MIN_GAP = OBS + NEXT  # 12 s: same-track windows this far apart share no target audio
 BURN_MAX = 6 * FPS  # longest burn-in the sampler leaves room for
 SLOW_WINDOWS_S = (4, 16, 64)
+GRID = 5 * SLOW_EVERY  # frames between points of the present-matching grid (1 s)
+NBR_K = 8
 
 
 # -- loaders (raw, unstandardised) -------------------------------------------
@@ -156,7 +165,59 @@ def prepare(raw_tracks, stats=None):
         t["slow"] = ((t["slow"] - stats["slow_mean"]) / stats["slow_std"]).astype(np.float32)
         T = len(t["fast"])
         t["music"] = t["fast"][:, :N_DESC].reshape(T // MUSIC_EVERY, MUSIC_EVERY, N_DESC).mean(1)
+        t["summ"] = now_summary(t)
+    if fit:
+        stats["summ_mean"], stats["summ_std"] = _stats([t["summ"] for t in out])
+    for t in out:
+        t["summ"] = ((t["summ"] - stats["summ_mean"]) / stats["summ_std"]).astype(np.float32)
+        t["nbr"] = neighbour_table(t["summ"])
     return out, stats
+
+
+# -- present matching -----------------------------------------------------------
+def n_grid(track):
+    return (n_starts(track) - 1) // (GRID // SLOW_EVERY) + 1 if n_starts(track) > 0 else 0
+
+
+def grid_frame(g):
+    """Start frame of the observed window at grid index g."""
+    return BURN_MAX + GRID * g
+
+
+def now_summary(track):
+    """Unstandardised [G, 2 N_DESC]: per-dimension mean and std over time of
+    the "now" descriptor (4 s) of every grid window."""
+    G, n = n_grid(track), OBS // MUSIC_EVERY
+    if G == 0:
+        return np.zeros((0, 2 * N_DESC), np.float32)
+    m = track["music"].astype(np.float64)
+    a = (grid_frame(np.arange(G))) // MUSIC_EVERY
+    c1 = np.concatenate([np.zeros((1, N_DESC)), np.cumsum(m, 0)])
+    c2 = np.concatenate([np.zeros((1, N_DESC)), np.cumsum(m * m, 0)])
+    mean = (c1[a + n] - c1[a]) / n
+    var = np.maximum((c2[a + n] - c2[a]) / n - mean**2, 0)
+    return np.concatenate([mean, np.sqrt(var)], 1).astype(np.float32)
+
+
+def neighbour_table(summ, k=NBR_K):
+    """For every grid window, the k nearest windows by summary distance,
+    chosen greedily so that they are >= 12 s from the anchor and from each
+    other (so their targets share no audio). -> int [G, k], -1 = none."""
+    G = len(summ)
+    nbr = np.full((G, k), -1, np.int64)
+    if G == 0:
+        return nbr
+    gap = MIN_GAP // GRID
+    x = summ.astype(np.float64)
+    d = (x * x).sum(1)[:, None] + (x * x).sum(1)[None] - 2 * x @ x.T
+    idx = np.arange(G)
+    d[np.abs(idx[:, None] - idx[None]) < gap] = np.inf
+    for j in range(k):
+        best = d.argmin(1)
+        ok = np.isfinite(d[idx, best])
+        nbr[ok, j] = best[ok]
+        d[np.abs(idx[None] - best[:, None]) < gap] = np.inf  # too close to the one just taken
+    return nbr
 
 
 # -- target views ---------------------------------------------------------------
@@ -165,9 +226,13 @@ def music_now(track, t0):
     return track["music"][t0 // MUSIC_EVERY : (t0 + OBS) // MUSIC_EVERY]
 
 
-def music_next(track, t0):
-    """Descriptor over the following 8 s [t0 + 4 s, t0 + 12 s) -> [80, 9]."""
-    return track["music"][(t0 + OBS) // MUSIC_EVERY : (t0 + OBS + NEXT) // MUSIC_EVERY]
+def music_next(track, t0, delta=True):
+    """Descriptor over the following 8 s [t0 + 4 s, t0 + 12 s) -> [80, 9].
+    delta=True (the default target): minus the mean descriptor of the
+    observed 4 s, i.e. how the music is about to change rather than what it
+    will be (which, music being autocorrelated, the present largely gives)."""
+    nxt = track["music"][(t0 + OBS) // MUSIC_EVERY : (t0 + OBS + NEXT) // MUSIC_EVERY]
+    return nxt - music_now(track, t0).mean(0) if delta else nxt
 
 
 def n_starts(track):
@@ -184,7 +249,7 @@ def window(track, t0, burn):
     return track["fast"][a : t0 + OBS], track["slow"][a // SLOW_EVERY : (t0 + OBS) // SLOW_EVERY]
 
 
-def collate(tracks, picks, burn, slow_picks=None):
+def collate(tracks, picks, burn, slow_picks=None, delta=True):
     """picks: list of (track index, t0). slow_picks: where to take the slow
     features from instead (the shuffled-slow control)."""
     slow_picks = slow_picks or picks
@@ -193,7 +258,7 @@ def collate(tracks, picks, burn, slow_picks=None):
         fast=f([window(tracks[i], t0, burn)[0] for i, t0 in picks]),
         slow=f([window(tracks[i], t0, burn)[1] for i, t0 in slow_picks]),
         now=f([music_now(tracks[i], t0) for i, t0 in picks]),
-        next=f([music_next(tracks[i], t0) for i, t0 in picks]),
+        next=f([music_next(tracks[i], t0, delta) for i, t0 in picks]),
         track=torch.tensor([i for i, _ in picks]),
         t0=torch.tensor([t0 for _, t0 in picks]),
         burn=burn,
@@ -231,11 +296,43 @@ def sample_picks(tracks, batch, rng):
     return picks
 
 
-def sample_batch(tracks, batch, burn, rng, shuffle_slow=False):
-    picks = sample_picks(tracks, batch, rng)
+def sample_matched(tracks, n, group, rng):
+    """About n picks in groups of `group`: a random anchor window and its
+    nearest present-matched neighbours (same track first; if the track runs
+    out, the nearest window of a few other tracks)."""
+    Gs = np.array([len(t["nbr"]) for t in tracks])
+    ok = np.flatnonzero(Gs > 0)
+    picks = []
+    while len(picks) + group <= n:
+        i = int(rng.choice(ok))
+        a = int(rng.integers(Gs[i]))
+        members = [(i, a)] + [(i, int(j)) for j in tracks[i]["nbr"][a] if j >= 0][: group - 1]
+        others = [j for j in ok if j != i]
+        for j in rng.permutation(others)[: 2 * (group - len(members))]:
+            if len(members) == group:
+                break
+            d = ((tracks[j]["summ"] - tracks[i]["summ"][a]) ** 2).sum(1)
+            members.append((int(j), int(d.argmin())))
+        picks += [(i, int(grid_frame(g))) for i, g in members]
+    return picks
+
+
+def near_mask(track, t0):
+    """[B, B] bool: pairs of different windows of the same track closer than
+    12 s. Their audio overlaps, so they are not used as negatives."""
+    same = track[:, None] == track[None, :]
+    near = (t0[:, None] - t0[None, :]).abs() < MIN_GAP
+    return same & near & ~torch.eye(len(track), dtype=torch.bool)
+
+
+def sample_batch(tracks, batch, burn, rng, shuffle_slow=False, delta=True, match_frac=0.5, match_group=4):
+    """match_frac of the batch is present-matched groups (see
+    sample_matched); the rest is half one track, half other tracks."""
+    picks = sample_matched(tracks, int(round(match_frac * batch)), match_group, rng) if match_frac > 0 else []
+    picks += sample_picks(tracks, batch - len(picks), rng)
     slow_picks = None
     if shuffle_slow:  # slow features from an unrelated track / time
         ns = np.array([n_starts(t) for t in tracks])
         ok = np.flatnonzero(ns > 0)
         slow_picks = [(int(i), int(BURN_MAX + SLOW_EVERY * rng.integers(ns[i]))) for i in rng.choice(ok, len(picks))]
-    return collate(tracks, picks, burn, slow_picks)
+    return collate(tracks, picks, burn, slow_picks, delta)

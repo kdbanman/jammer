@@ -85,8 +85,23 @@ start. Window starts lie on the 0.2 s grid.
 **Training defaults.** Batch 64, burn-in 3–5 s (random per batch) + 4 s
 observed, Adam 1e-3, gradient clip 1, symmetric InfoNCE with learned
 temperatures, observer noise σ = 0.25, effort weight 0.03, loss weights 1/1.
-Half of each batch is one track at times ≥ 12 s apart (fewer if the track is
-short), the rest from other tracks.
+
+- *Observer is blind to static pose*: each coordinate's window mean is
+  removed after the noise is added (`--no-demean` restores raw q;
+  `--observe-velocity` gives it 25 Hz differences only).
+- *"next" target is the change* (`--next-target delta`): the upcoming 8 s
+  descriptor minus the mean descriptor of the observed 4 s.
+- *Present-matched negatives* (`--match-frac 0.5`, `--match-group 4`): half
+  the batch is groups of an anchor window plus its nearest neighbours by
+  "now" summary (mean and std over the 4 s of each descriptor dimension,
+  standardised), same track, ≥ 12 s from the anchor and from each other
+  (table of 8 per 1 s grid point, built in `prepare`; other tracks fill a
+  group if the track runs out). The other half is as before (half one
+  track ≥ 12 s apart, half other tracks). Same-track pairs closer than 12 s
+  that end up in one batch are masked out of the loss.
+- *References without a body* (`--reference full|fast`): the same heads on
+  the controller's lagged inputs over burn-in + window (ceiling) or on the
+  lagged fast features of the observed window (reactive floor).
 
 **Deviations and choices.**
 
@@ -109,19 +124,41 @@ short), the rest from other tracks.
   (their audio overlaps the target).
 
 **Smoke run** (5 training tracks, held-out `blokone_the_storm`, 14 min /
-~1,300 steps each, 155 test windows, chance top-1 0.007). Far too little
-data for conclusions; both bodies memorise the training tracks (train
-*next* accuracy → 1.0, test *next* InfoNCE above the chance value).
+~1,300 steps each, 155 test windows, whole-track rollouts). Far too little
+data for conclusions: everything memorises the training tracks (train
+accuracies → 1.0, test *next* InfoNCE above its chance value). "matched" =
+candidates restricted to the 16 present-matched windows (chance top-1
+0.059, top-5 0.29); "same" = all same-track windows ≥ 12 s away (chance
+0.007).
 
-| body | now top-1 / top-5 | next top-1 / top-5 |
-|---|---|---|
-| full | 0.95 / 1.00 | 0.24 / 0.40 |
-| reactive | 0.96 / 1.00 | 0.19 / 0.45 |
-| full, slow features shifted half a track at test | 0.85 / 0.97 | 0.15 / 0.28 |
+| | now top-1 (same) | next top-1 / top-5 (same) | next top-1 / top-5 (matched) |
+|---|---|---|---|
+| full body | 0.99 | 0.17 / 0.35 | 0.37 / 0.79 |
+| reactive body | 0.98 | 0.19 / 0.37 | 0.40 / 0.79 |
+| full body, slow shifted half a track at test | 0.98 | 0.14 / 0.32 | 0.32 / 0.75 |
+| reference: fast features of the window (floor) | 0.96 | 0.22 / 0.50 | 0.36 / 0.84 |
+| reference: all controller inputs (ceiling) | 0.83 | 0.07 / 0.27 | 0.28 / 0.61 |
 
-No full-vs-reactive gap is resolvable (standard error ≈ 0.03 on one track),
-and the stand-in slow features are only long-window acoustics, so none was
-expected. Whole-track rollouts score the same as 4 s burn-ins, so the
-controller does not drift over minutes. Over half of the motion's power is
-below 0.2 Hz: much of the identification is carried by slowly drifting
-posture rather than by movement.
+Reading: no anticipation is resolvable (standard error ≈ 0.04). The
+"ceiling" is *below* the floor here: with five tracks, the 84-channel, 8 s
+reference overfits more than the 12-channel one, so the bounds only become
+meaningful on the corpus. The floor is far above chance on matched
+candidates: matching on mean/std leaves the temporal detail of the 4 s
+window, which still predicts the change, so matched accuracy must be read
+against the floor, not against chance. Rollouts score the same as 4 s
+burn-ins (no drift over minutes).
+
+Motion before → after making the observer pose-blind (full body; share of
+power per band, all coordinates pooled):
+
+| trajectory | <0.2 Hz | 0.2–1 Hz | 1–4 Hz | >4 Hz | std within 4 s |
+|---|---|---|---|---|---|
+| the_storm, raw observer | 0.73 | 0.16 | 0.11 | 0.002 | 0.20 |
+| the_storm, de-meaned observer | 0.57 | 0.21 | 0.22 | 0.002 | 0.30 |
+| voyage_to_pluto, raw observer | 0.56 | 0.22 | 0.22 | 0.002 | 0.18 |
+| voyage_to_pluto, de-meaned observer | 0.49 | 0.23 | 0.29 | 0.002 | 0.21 |
+
+The body neither went limp nor jittery, so noise and effort were left
+alone (3–5 % of controls saturated). Posture still drifts — about half the
+power is below 0.2 Hz — but now as an unpenalised by-product the observer
+cannot use; |q| reaches 2.2 on the held-out track, beyond the nominal ±1.5.
