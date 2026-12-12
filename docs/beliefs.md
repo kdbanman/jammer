@@ -101,3 +101,9 @@ is worth it.
   tracking contrast rather than level, ~0.5 s lag, and no beat pulse. The E3
   objective gains level-priced effort and a memoryless frame-aligned sync
   term.
+- 2026-12-12: after E3 on the corpus (`e3-results.md`). The body works as a
+  dancer (0.02 s accent lag, onset correlation ~0.85) but forecast-fed and
+  reactive bodies are indistinguishable; visible pre-drop tension comes from
+  the forecaster's drop probability, which is acoustic. Belief 3 (objective +
+  body) is supported as a way to get dance without RL; belief 1 remains
+  undemonstrated.
