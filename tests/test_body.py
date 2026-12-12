@@ -508,3 +508,36 @@ def test_warm_batches_pad_before_track_start():
         assert s == max(3200 - t0, 0) and (b["fast"][k, :s] == 0).all()
         assert np.array_equal(b["fast"][k, s:].numpy(), tracks[i]["fast"][max(t0 - 3200, 0) : t0 + 200])
     assert (b["start"] > 0).any()
+
+
+def test_train_resume_continues_step_optimiser_and_log(tmp_path, monkeypatch):
+    """--resume picks up model, optimiser, step count and wall time from
+    <name>_latest.pt and appends to the log."""
+    import json
+    import sys
+
+    from jammer import train_body as tb
+
+    root = tmp_path / "export"
+    root.mkdir()
+    fake_export(root, names=("a", "b", "c", "d"), T5=400)
+    idx = json.load(open(root / "index.json"))
+    for t, split in zip(idx["tracks"], ["train", "train", "val", "train"]):
+        t["split"] = split
+    json.dump(idx, open(root / "index.json", "w"))
+    out = tmp_path / "out"
+    base = ["train_body", "--name", "r", "--data", str(root), "--out", str(out), "--batch", "8", "--warm-max", "0",
+            "--log-every", "1", "--eval-every", "1000", "--threads", "1"]
+    monkeypatch.setattr(sys, "argv", base + ["--steps", "3"])
+    tb.main()
+    latest = out / "ckpt" / "r_latest.pt"
+    a = torch.load(latest, weights_only=False)
+    assert a["step"] == 3 and a["opt"] is not None
+    monkeypatch.setattr(sys, "argv", base + ["--steps", "5", "--resume"])
+    tb.main()
+    b = torch.load(latest, weights_only=False)
+    assert b["step"] == 5 and b["minutes"] >= a["minutes"]
+    assert b["opt"]["state"][0]["step"] == 5  # Adam's own step count carried over
+    assert [json.loads(l)["step"] for l in open(out / "r.jsonl")] == [1, 2, 3, 4, 5]
+    body, heads, _ = tb.load_ckpt(str(out / "ckpt" / "r.pt"))  # evaluation still reads the checkpoint
+    assert body is not None

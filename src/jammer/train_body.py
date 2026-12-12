@@ -172,12 +172,17 @@ def load_split(data, test_names, slow="long"):
     return train, test, stats
 
 
-def save(path, body, heads, args, stats, step, dims):
+def save(path, body, heads, args, stats, step, dims, opt=None, minutes=0.0):
+    """opt and minutes (wall time used so far) are what --resume needs. The
+    file is written under a temporary name and renamed, so a kill during a
+    save never leaves a truncated checkpoint."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     torch.save(
-        dict(body=body.state_dict() if body else None, heads=heads.state_dict(), args=vars(args), stats=stats, step=step, **dims),
-        path,
+        dict(body=body.state_dict() if body else None, heads=heads.state_dict(), args=vars(args), stats=stats, step=step,
+             opt=opt.state_dict() if opt else None, minutes=minutes, **dims),
+        path + ".tmp",
     )
+    os.replace(path + ".tmp", path)
 
 
 def load_ckpt(path):
@@ -209,6 +214,8 @@ def main():
     ap.add_argument("--warm-max", type=float, default=60.0, help="longest no-gradient warm-up rollout, s; 0 = always from rest")
     ap.add_argument("--rest-frac", type=float, default=0.25, help="fraction of batches that start from rest")
     ap.add_argument("--ckpt-minutes", type=float, default=15.0, help="also checkpoint this often (and keep a _latest copy)")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from <name>_latest.pt if it exists: model, optimiser, step and wall time used")
     ap.add_argument("--effort-alpha", type=float, default=0.7, help="effort price = effort * exp(-alpha * level); 0 = flat")
     ap.add_argument("--w-accent", type=float, default=1.0, help="weight of the accent correlation term; 0 = off")
     ap.add_argument("--w-now", type=float, default=1.0)
@@ -251,11 +258,26 @@ def main():
     log_path = os.path.join(args.out, f"{args.name}.jsonl")
     ckpt_path = os.path.join(args.out, "ckpt", f"{args.name}.pt")
     os.makedirs(args.out, exist_ok=True)
-    log = open(log_path, "w")
-    t_start = t_last = t_ckpt = time.time()
-    step_last = 0
+    latest = ckpt_path[:-3] + "_latest.pt"
+    step0, used = 0, 0.0
+    if args.resume and os.path.exists(latest):
+        ck = torch.load(latest, weights_only=False)
+        if body:
+            body.load_state_dict(ck["body"])
+        heads.load_state_dict(ck["heads"])
+        opt.load_state_dict(ck["opt"])
+        step0, used = ck["step"], ck["minutes"]
+        rng = np.random.default_rng([args.seed, step0])  # the sampler is not saved; continue with a fresh stream
+        torch.manual_seed(args.seed + step0)
+        print(f"resumed from {latest}: step {step0}, {used:.1f} min used", flush=True)
+    log = open(log_path, "a" if step0 else "w")
+    t_last = t_ckpt = time.time()
+    t_start = t_last - 60 * used
+    step_last = step0
+    step = step0
+    elapsed = lambda: (time.time() - t_start) / 60
 
-    for step in range(1, args.steps + 1):
+    for step in range(step0 + 1, args.steps + 1):
         burn = 200 if args.reference else int(rng.integers(15, 26)) * 10  # 3-5 s, on the 0.2 s grid
         warm = 0
         if body and args.warm_max > 0 and rng.random() >= args.rest_frac:
@@ -325,19 +347,19 @@ def main():
                 heads.train()
                 if body:
                     body.train()
-                save(ckpt_path, body, heads, args, stats, step, dims)
+                save(ckpt_path, body, heads, args, stats, step, dims, opt, elapsed())
             t_last, step_last = time.time(), step  # evaluation time is not counted
             log.write(json.dumps(rec) + "\n")
             log.flush()
             print(json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in rec.items()}), flush=True)
         if time.time() - t_ckpt > 60 * args.ckpt_minutes:
             t_ckpt = time.time()
-            save(ckpt_path, body, heads, args, stats, step, dims)
-            save(ckpt_path[:-3] + "_latest.pt", body, heads, args, stats, step, dims)
+            save(ckpt_path, body, heads, args, stats, step, dims, opt, elapsed())
+            save(latest, body, heads, args, stats, step, dims, opt, elapsed())
         if done:
             break
-    save(ckpt_path, body, heads, args, stats, step, dims)
-    save(ckpt_path[:-3] + "_latest.pt", body, heads, args, stats, step, dims)
+    save(ckpt_path, body, heads, args, stats, step, dims, opt, elapsed())
+    save(latest, body, heads, args, stats, step, dims, opt, elapsed())
     print("saved", ckpt_path)
 
 
