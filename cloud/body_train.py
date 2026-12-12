@@ -3,6 +3,7 @@
     modal run cloud/body_train.py::smoke                   # 3-minute runs, steps/s for 1 / 2 / 4 threads
     modal deploy cloud/body_train.py && modal run cloud/body_train.py::launch   # the four 8 h runs, detached
     modal run cloud/body_train.py::status                  # last log line of each run
+    modal run --detach cloud/body_train.py::evaluation     # corpus evaluation + rollouts -> export/body/
 
 Each run reads the export from the volume (unpacked to local disk from the
 tar shards), trains with `python -m jammer.train_body --resume`, and copies
@@ -105,6 +106,48 @@ def last_lines(dest=RUNS):
     return out
 
 
+ROLL_TRACKS = "blokone_the_storm,777650,1045800,436054,1051510"
+
+
+@app.function(image=image, volumes={"/data": vol}, cpu=3, memory=10240, timeout=6 * 3600)
+def evaluate(tag="full"):
+    """Corpus evaluation of the four runs on the full test split, rollouts
+    for long seed 0 and none, and everything copied to export/body/ so the
+    file endpoint serves it."""
+    import shutil
+    import subprocess
+
+    unpack()
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+    ck = lambda t: f"{RUNS}/ckpt/{t}.pt"
+    labels = {"long": "long_s0", "long1": "long_s1", "none": "none_s0", "short": "short_s0"}
+    out = "/tmp/body"
+    os.makedirs(out, exist_ok=True)
+    base = ["python", "-m", "jammer.eval_body"]
+    jobs = [base + ["corpus"] + [f"{k}={ck(v)}" for k, v in labels.items()] + ["--data", LOCAL, "--tag", tag, "-o", f"{out}/eval"]]
+    for k in ("long", "none"):
+        jobs.append(base + ["rollout", ck(labels[k]), "--data", LOCAL, "--tracks", ROLL_TRACKS, "-o", f"{out}/traj/{k}"])
+    # the slow cache must exist before processes share it
+    subprocess.run(["python", "-c", f"from jammer import bodydata as b; [b._slow_cache('{LOCAL}', v) for v in ('long', 'short')]"],
+                   cwd="/root", env=env, check=True)
+    procs = [subprocess.Popen(j, cwd="/root", env=env) for j in jobs]
+    codes = [p.wait() for p in procs]
+    for t in labels.values():
+        os.makedirs(f"{out}/ckpt", exist_ok=True)
+        os.makedirs(f"{out}/logs", exist_ok=True)
+        shutil.copy(ck(t), f"{out}/ckpt/{t}.pt")
+        shutil.copy(f"{RUNS}/{t}.jsonl", f"{out}/logs/{t}.jsonl")
+    dest = f"{EXPORT}/body"
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(out, dest)
+    files = sorted((os.path.relpath(os.path.join(r, f), EXPORT), os.path.getsize(os.path.join(r, f)))
+                   for r, _, fs in os.walk(dest) for f in fs)
+    json.dump([{"path": p, "bytes": n} for p, n in files], open(f"{dest}/files.json", "w"), indent=1)
+    vol.commit()
+    path = f"{out}/eval/eval_{tag}.json"
+    return {"codes": codes, "files": files, "eval": json.load(open(path)) if os.path.exists(path) else None}
+
+
 KEYS = ("step", "minutes", "steps_per_s", "nce_now", "nce_next", "acc_next", "test_next_top1", "u_sat")
 
 
@@ -130,3 +173,13 @@ def launch():
 def status():
     for k, v in last_lines.remote().items():
         print(k, v["lines"], {q: v["last"].get(q) for q in KEYS})
+
+
+@app.local_entrypoint()
+def evaluation():
+    r = evaluate.remote()
+    os.makedirs("out/e3", exist_ok=True)
+    json.dump(r, open("out/e3/eval_full.json", "w"), indent=1)
+    print(r["codes"])
+    for p, n in r["files"]:
+        print(p, n)
